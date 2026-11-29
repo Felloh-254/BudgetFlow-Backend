@@ -29,10 +29,14 @@ PORT=8080
 DATABASE_URL=postgres://user:password@localhost:5432/budgetflow?sslmode=disable
 JWT_SECRET=replace-with-a-long-random-secret
 JWT_EXPIRY_HOURS=24
-CORS_ORIGINS=http://localhost:5173
+CORS_ORIGIN=http://localhost:5173,https://localhost
+LOG_LEVEL=info
+LOG_FORMAT=text
+# Optional: enables POST /api/auth/google
+GOOGLE_CLIENT_ID=your-client-id.apps.googleusercontent.com
 ```
 
-`DATABASE_URL` and `JWT_SECRET` are required. The other values have defaults, but setting them explicitly makes local setup easier to understand. URL-encode special characters in database usernames and passwords.
+`PORT`, `DATABASE_URL`, `JWT_SECRET`, `JWT_EXPIRY_HOURS`, `CORS_ORIGIN`, `LOG_LEVEL` and `LOG_FORMAT` are required; the server refuses to start without them. `CORS_ORIGIN` is a comma-separated list of allowed browser origins (`*` allows any). Include `https://localhost` for the Android app, which runs the frontend inside a WebView on that origin. `GOOGLE_CLIENT_ID` must be the same OAuth client id the frontend uses as `VITE_GOOGLE_CLIENT_ID`. URL-encode special characters in database usernames and passwords.
 
 3. Create the PostgreSQL database named in `DATABASE_URL`.
 4. Apply the schema:
@@ -86,8 +90,8 @@ Public endpoints:
 
 - `POST /api/auth/register` - create an account
 - `POST /api/auth/login` - receive a JWT
-- `POST /api/forgot-password` - request a password reset
-- `PUT /api/password/reset` - reset a password
+- `POST /api/auth/google` - sign in with a Google ID token
+- `POST /api/forgot-password` - request a password reset (email delivery not implemented yet)
 
 Protected endpoints require `Authorization: Bearer <token>`:
 

@@ -21,7 +21,6 @@ func JWT(tokens *auth.TokenManager, logger *slog.Logger) echo.MiddlewareFunc {
 				logger.Warn("Missing or malformed token",
 					"method", c.Request().Method,
 					"path", c.Request().URL.Path,
-					"header", header,
 				)
 				return c.JSON(http.StatusUnauthorized, echo.Map{"error": "missing token"})
 			}
@@ -33,7 +32,6 @@ func JWT(tokens *auth.TokenManager, logger *slog.Logger) echo.MiddlewareFunc {
 				logger.Warn("Invalid JWT token",
 					"method", c.Request().Method,
 					"path", c.Request().URL.Path,
-					"header", header,
 				)
 				return c.JSON(http.StatusUnauthorized, echo.Map{"error": "invalid or expired token"})
 			}

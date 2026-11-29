@@ -72,7 +72,11 @@ func run() error {
 	recurringRepo := repository.NewRecurringRepository(pool)
 
 	// Services (business logic)
-	authService := service.NewAuthService(userRepo, tokens, base)
+	googleVerifier := auth.NewGoogleVerifier(cfg.GoogleClientID)
+	if !googleVerifier.Configured() {
+		base.Warn("GOOGLE_CLIENT_ID not set; Google sign-in is disabled")
+	}
+	authService := service.NewAuthService(userRepo, tokens, googleVerifier, base)
 	budgetService := service.NewBudgetService(budgetRepo, categoryRepo, base)
 	categoryService := service.NewCategoryService(categoryRepo, base)
 	transactionService := service.NewTransactionService(transactionRepo, categoryRepo, accountRepo, ledgerRepo, balanceRepo, pool, base)
@@ -95,7 +99,7 @@ func run() error {
 	e.HideBanner = true
 	e.HTTPErrorHandler = handler.HTTPErrorHandler
 
-	routes.RegisterMiddleware(e)
+	routes.RegisterMiddleware(e, cfg.CORSOrigins)
 	routes.RegisterHealthCheck(e)
 	routes.RegisterSwaggerUI(e, base)
 	routes.RegisterPublicRoutes(e, authHandler)

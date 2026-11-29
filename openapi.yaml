@@ -126,6 +126,42 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /api/auth/google:
+    post:
+      summary: Sign in with Google
+      description: >
+        Exchanges a Google Identity Services ID token for an API JWT. Creates the
+        user on first sign-in, or links an existing account with the same verified
+        email. Returns 503 when GOOGLE_CLIENT_ID is not configured.
+      tags:
+      - Authentication
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - credential
+              properties:
+                credential:
+                  type: string
+                  description: The ID token from Google Identity Services
+      responses:
+        '200':
+          description: Login successful (same shape as /api/auth/login)
+        '401':
+          description: Token invalid, expired, for another client, or email unverified
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Google sign-in not configured
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /api/forgot-password:
     post:
       summary: Request password reset
@@ -158,47 +194,6 @@ paths:
                     example: Password reset instructions sent to email
         '400':
           description: Invalid input
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-  /api/password/reset:
-    put:
-      summary: Reset password
-      description: Reset user password using reset token
-      tags:
-      - Authentication
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required:
-              - token
-              - new_password
-              properties:
-                token:
-                  type: string
-                  example: reset_token_123
-                new_password:
-                  type: string
-                  format: password
-                  minLength: 6
-                  example: newpassword123
-      responses:
-        '200':
-          description: Password reset successful
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  message:
-                    type: string
-                    example: Password updated successfully
-        '400':
-          description: Invalid token or password
           content:
             application/json:
               schema:
