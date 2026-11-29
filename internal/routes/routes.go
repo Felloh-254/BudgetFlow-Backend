@@ -41,6 +41,7 @@ func RegisterProtectedRoutes(
 	summaryHandler *handler.SummaryHandler,
 	goalHandler *handler.GoalHandler,
 	recurringHandler *handler.RecurringHandler,
+	mpesaHandler *handler.MpesaHandler,
 ) {
 	api := e.Group("/api", appmw.JWT(tokens, logger))
 
@@ -89,6 +90,19 @@ func RegisterProtectedRoutes(
 	api.POST("/recurring/:id/resume", recurringHandler.SetActive(true))
 	api.DELETE("/recurring/:id", recurringHandler.Delete)
 	api.POST("/recurring/run", recurringHandler.RunDue)
+
+	// ---- M-Pesa SMS ingest, review inbox, rules ----
+	mp := api.Group("/mpesa", middleware.BodyLimit("512K"))
+	mp.POST("/messages", mpesaHandler.Ingest)
+	mp.GET("/pending", mpesaHandler.ListPending)
+	mp.POST("/pending/:id/approve", mpesaHandler.Approve)
+	mp.DELETE("/pending/:id", mpesaHandler.Dismiss)
+	mp.GET("/rules", mpesaHandler.ListRules)
+	mp.POST("/rules", mpesaHandler.SaveRule)
+	mp.DELETE("/rules/:id", mpesaHandler.DeleteRule)
+	mp.GET("/settings", mpesaHandler.GetSettings)
+	mp.PUT("/settings", mpesaHandler.PutSettings)
+	mp.POST("/accounts/:id/adjust", mpesaHandler.Adjust)
 }
 
 // RegisterMiddleware installs request id, logging, recovery and CORS.

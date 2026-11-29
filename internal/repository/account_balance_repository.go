@@ -99,15 +99,14 @@ func (r *AccountBalanceRepository) UpdateBalance(ctx context.Context, accountID 
 	return success, nil
 }
 
-// GetBalanceForUpdateTx loads and locks an account balance using the caller's transaction.
-func (r *AccountBalanceRepository) GetBalanceForUpdateTx(ctx context.Context, tx pgx.Tx, accountID int) (float64, int, error) {
-	var balance float64
-	var version int
-	err := tx.QueryRow(ctx,
-		`SELECT balance, version FROM account_balances WHERE account_id = $1 FOR UPDATE`,
+// GetBalanceForUpdateTx loads and locks an account balance using the caller's
+// transaction. allowNegative is true for loan accounts.
+func (r *AccountBalanceRepository) GetBalanceForUpdateTx(ctx context.Context, tx pgx.Tx, accountID int) (balance float64, version int, allowNegative bool, err error) {
+	err = tx.QueryRow(ctx,
+		`SELECT balance, version, allow_negative FROM account_balances WHERE account_id = $1 FOR UPDATE`,
 		accountID,
-	).Scan(&balance, &version)
-	return balance, version, err
+	).Scan(&balance, &version, &allowNegative)
+	return balance, version, allowNegative, err
 }
 
 // UpdateBalanceTx writes a balance and transaction reference atomically.

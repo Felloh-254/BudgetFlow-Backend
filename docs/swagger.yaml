@@ -912,6 +912,209 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /api/mpesa/messages:
+    post:
+      summary: Ingest M-Pesa SMS (batch)
+      description: >
+        Parses up to 200 SMS bodies from the MPESA sender and records them in the
+        ledger. Messages are processed oldest first. The M-Pesa transaction code is
+        the idempotency key (`mpesa:<CODE>`), so re-sending, CSV imports and Daraja
+        callbacks never create duplicates. Raw SMS text is never stored.
+        Lender disbursements, Fuliza and M-Shwari become transfers against loan or
+        savings accounts, which are created automatically on first use.
+      tags: [M-Pesa]
+      security:
+      - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [messages]
+              properties:
+                account_id:
+                  type: integer
+                  description: M-Pesa account to post to; optional if the user has exactly one
+                messages:
+                  type: array
+                  maxItems: 200
+                  items:
+                    type: object
+                    required: [sender, body]
+                    properties:
+                      sender: {type: string, example: MPESA}
+                      body: {type: string}
+                      received_at: {type: string, format: date-time}
+      responses:
+        '200':
+          description: Per-message results in request order
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  results:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        index: {type: integer}
+                        status:
+                          type: string
+                          enum: [posted, duplicate, review, waiting, reversed, ignored, unparseable, rejected]
+                        code: {type: string}
+                        kind: {type: string}
+                        transaction_id: {type: integer}
+                        pending_id: {type: integer}
+                        detail: {type: string}
+                  retried:
+                    type: integer
+                    description: Earlier waiting items that posted during this batch
+                  drift:
+                    type: number
+                    description: App balance (including inbox items) minus the latest SMS balance
+        '400':
+          description: Validation error (e.g. no M-Pesa account yet)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /api/mpesa/pending:
+    get:
+      summary: List the review inbox
+      description: Parsed items waiting for review, or for an earlier transaction (waiting). Includes a suggested posting.
+      tags: [M-Pesa]
+      security:
+      - BearerAuth: []
+      responses:
+        '200':
+          description: Pending items
+  /api/mpesa/pending/{id}/approve:
+    post:
+      summary: Save a pending item
+      tags: [M-Pesa]
+      security:
+      - BearerAuth: []
+      parameters:
+      - {name: id, in: path, required: true, schema: {type: integer}}
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                title: {type: string}
+                category: {type: string}
+                transfer_account_id:
+                  type: integer
+                  description: Record as a transfer to/from one of your own accounts
+                remember:
+                  type: boolean
+                  description: Save a rule so this payee is handled the same way next time
+      responses:
+        '200':
+          description: Recorded
+        '409':
+          description: Not enough balance in the app yet
+  /api/mpesa/pending/{id}:
+    delete:
+      summary: Dismiss a pending item without recording it
+      tags: [M-Pesa]
+      security:
+      - BearerAuth: []
+      parameters:
+      - {name: id, in: path, required: true, schema: {type: integer}}
+      responses:
+        '200':
+          description: Dismissed
+  /api/mpesa/rules:
+    get:
+      summary: List remembered payee rules
+      tags: [M-Pesa]
+      security:
+      - BearerAuth: []
+      responses:
+        '200':
+          description: Rules
+    post:
+      summary: Create or replace a payee rule
+      tags: [M-Pesa]
+      security:
+      - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [match_value]
+              properties:
+                match_kind: {type: string, enum: [counterparty, paybill_account]}
+                match_value: {type: string, example: 'SUNRISE APARTMENTS LTD|HOUSE B4'}
+                action: {type: string, enum: [categorize, transfer, review, ignore]}
+                category: {type: string}
+                title: {type: string}
+                target_account_id: {type: integer}
+      responses:
+        '200':
+          description: Saved rule
+  /api/mpesa/rules/{id}:
+    delete:
+      summary: Delete a payee rule
+      tags: [M-Pesa]
+      security:
+      - BearerAuth: []
+      parameters:
+      - {name: id, in: path, required: true, schema: {type: integer}}
+      responses:
+        '200':
+          description: Deleted
+  /api/mpesa/settings:
+    get:
+      summary: Get M-Pesa ingest settings
+      tags: [M-Pesa]
+      security:
+      - BearerAuth: []
+      responses:
+        '200':
+          description: Settings
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  review_all: {type: boolean}
+    put:
+      summary: Update M-Pesa ingest settings
+      tags: [M-Pesa]
+      security:
+      - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                review_all:
+                  type: boolean
+                  description: Send every message without a saved rule to the review inbox
+      responses:
+        '200':
+          description: Saved
+  /api/mpesa/accounts/{id}/adjust:
+    post:
+      summary: Match an account to its latest SMS balance
+      description: Posts a one-off adjustment so the app balance (including inbox items) equals the latest SMS-reported balance, then retries waiting items.
+      tags: [M-Pesa]
+      security:
+      - BearerAuth: []
+      parameters:
+      - {name: id, in: path, required: true, schema: {type: integer}}
+      responses:
+        '200':
+          description: Adjusted
 components:
   schemas:
     User:
@@ -1432,3 +1635,5 @@ tags:
   description: Income, expense, and transfer transaction management
 - name: Summary
   description: Financial summaries and reports
+- name: M-Pesa
+  description: SMS ingest, review inbox, payee rules and balance drift

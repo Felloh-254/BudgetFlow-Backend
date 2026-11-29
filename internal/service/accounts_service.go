@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 
 	"budgetapp/internal/apperr"
 	"budgetapp/internal/constants"
@@ -44,7 +45,19 @@ func (s *AccountsService) Create(ctx context.Context, userID int, in models.Acco
 		return nil, err
 	}
 
-	account, err := s.accounts.CreateAccount(ctx, userID, in.Name, in.Type, in.Provider, in.AccountNumber, in.Balance, in.Currency)
+	initial := in.Balance
+	if in.Type == "loan" {
+		initial = -in.Balance // stored as negative: money owed
+	}
+	account, err := s.accounts.CreateAccount(ctx, userID, repository.NewAccount{
+		Name:           in.Name,
+		Type:           in.Type,
+		Provider:       in.Provider,
+		Lender:         in.Lender,
+		AccountNumber:  in.AccountNumber,
+		InitialBalance: initial,
+		Currency:       in.Currency,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("create account (user=%d): %w", userID, err)
 	}
@@ -69,8 +82,21 @@ func (s *AccountsService) Update(ctx context.Context, accountID, userID int, in 
 		return nil, err
 	}
 
-	account, err := s.accounts.UpdateAccount(ctx, accountID, userID, in.Name, in.Type, in.Provider, in.AccountNumber, in.Currency)
-	if errors.Is(err, pgx.ErrNoRows) {
+	existing, err := s.accounts.GetAccountByID(ctx, accountID, userID)
+	if err != nil {
+		return nil, fmt.Errorf("update account (id=%d, user=%d): load: %w", accountID, userID, err)
+	}
+	if existing == nil {
+		return nil, apperr.ErrNotFound
+	}
+	// Switching to or from "loan" would flip the sign convention of an
+	// existing balance, so the type of a loan account is fixed.
+	if (existing.Type == "loan") != (in.Type == "loan") {
+		return nil, apperr.Validation("an account cannot be changed to or from a loan; create a new account instead")
+	}
+
+	account, err := s.accounts.UpdateAccount(ctx, accountID, userID, in.Name, in.Type, in.Provider, in.Lender, in.AccountNumber, in.Currency)
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && account == nil) {
 		return nil, apperr.ErrNotFound
 	}
 	if err != nil {
@@ -116,6 +142,13 @@ func validateAccountInput(in models.AccountInput) error {
 	} else if in.Provider != "" {
 		return apperr.ErrUnsupportedAccountType
 	}
+	if in.Type == "loan" {
+		if in.Lender == "" {
+			return apperr.Validation("lender is required for loan accounts")
+		}
+	} else if in.Lender != "" {
+		return apperr.Validation("lender is only allowed on loan accounts")
+	}
 	if in.Balance < 0 {
 		return apperr.ErrInvalidBalance
 	}
@@ -131,6 +164,8 @@ func validateAccountInput(in models.AccountInput) error {
 // normalizeAccountInput keeps provider-specific mobile money labels compatible
 // with clients that send them as the account type.
 func normalizeAccountInput(in models.AccountInput) (models.AccountInput, error) {
+	in.Name = strings.TrimSpace(in.Name)
+	in.Lender = strings.ToLower(strings.TrimSpace(in.Lender))
 	switch in.Type {
 	case "mpesa", "airtel_money":
 		provider := in.Type

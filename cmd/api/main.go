@@ -70,6 +70,7 @@ func run() error {
 	balanceRepo := repository.NewAccountBalanceRepository(pool)
 	goalRepo := repository.NewGoalRepository(pool)
 	recurringRepo := repository.NewRecurringRepository(pool)
+	mpesaRepo := repository.NewMpesaRepository(pool)
 
 	// Services (business logic)
 	googleVerifier := auth.NewGoogleVerifier(cfg.GoogleClientID)
@@ -84,6 +85,7 @@ func run() error {
 	accountService := service.NewAccountsService(accountRepo, base)
 	goalService := service.NewGoalService(goalRepo, base)
 	recurringService := service.NewRecurringService(recurringRepo, categoryRepo, transactionService, base)
+	mpesaService := service.NewMpesaService(transactionService, accountRepo, mpesaRepo, base)
 
 	// Handlers (HTTP)
 	authHandler := handler.NewAuthHandler(authService, base)
@@ -94,6 +96,7 @@ func run() error {
 	accountHandler := handler.NewAccountsHandler(accountService)
 	goalHandler := handler.NewGoalHandler(goalService)
 	recurringHandler := handler.NewRecurringHandler(recurringService)
+	mpesaHandler := handler.NewMpesaHandler(mpesaService)
 
 	e := echo.New()
 	e.HideBanner = true
@@ -115,6 +118,7 @@ func run() error {
 		summaryHandler,
 		goalHandler,
 		recurringHandler,
+		mpesaHandler,
 	)
 
 	// In-process scheduler for recurring rules. Fires every hour and

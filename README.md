@@ -104,10 +104,25 @@ Protected endpoints require `Authorization: Bearer <token>`:
 - `POST /api/transactions/transfer` - transfer money between accounts
 - `DELETE /api/transactions/:id` - delete a transaction and reverse its ledger effects
 - `GET /api/summary` - financial summary
+- `POST /api/mpesa/messages` - ingest a batch of M-Pesa SMS
+- `GET /api/mpesa/pending`, `POST /api/mpesa/pending/:id/approve`, `DELETE /api/mpesa/pending/:id` - review inbox
+- `GET|POST /api/mpesa/rules`, `DELETE /api/mpesa/rules/:id` - remembered payee rules
+- `GET|PUT /api/mpesa/settings` - review-everything switch
+- `POST /api/mpesa/accounts/:id/adjust` - match an account to its latest SMS balance
 
 Transaction creation is intentionally split by type. Amounts are supplied as positive values; the API determines the ledger direction from the transaction type. A quick entry only needs `amount`, `account_id`, and `type`; the API defaults the title, category, and date when they are omitted. Notes and fees are optional. Transfers use `from_account_id` and `to_account_id` instead of `account_id`.
 
 The `Idempotency-Key` header is optional. Clients that may retry a request should provide one; the backend safely accepts simple form submissions without making users manage request identifiers.
+
+## M-Pesa SMS Sync
+
+The phone forwards SMS from the `MPESA` sender to `POST /api/mpesa/messages`. The backend parses them (`internal/mpesa`), records them through the same ledger path as manual entries, and discards the text. Nothing from other senders is processed, and raw message text is never stored or logged.
+
+- **No duplicates.** The M-Pesa transaction code is the idempotency key (`mpesa:<CODE>`). SMS capture, inbox backfill, CSV statement import and Daraja callbacks all use it, so the same transaction is only recorded once.
+- **Mapping.** Received money and deposits become income. Sent money, Paybill, Buy Goods, Pochi la Biashara, withdrawals and airtime become expenses with the fee as `transaction_cost`. M-Shwari moves, Fuliza and known digital lenders (Tala, Branch, KCB M-Pesa, Hustler Fund and others) become transfers against savings or loan accounts. Those accounts are created on first use, and loan accounts may hold a negative balance. Reversals undo the original transaction.
+- **Review inbox.** New payees can be sent for review (`review_all`), and saved rules ("always treat this Paybill account as Rent") apply automatically afterwards. Only the parsed fields of pending items are stored, and they are deleted once handled.
+- **Out-of-order messages.** A message that would take the app balance below zero waits and is retried after each batch, so a backfill that arrives out of order still settles.
+- **Balance drift.** The balance printed in each SMS is kept, latest value only, as `reported_balance` on the account. The difference from the app balance shows when something was missed, and `/adjust` corrects it.
 
 ## Project Structure
 
@@ -119,6 +134,7 @@ internal/handler/     HTTP request and response handling
 internal/service/     Business rules
 internal/repository/  PostgreSQL data access and ledger operations
 internal/models/      API and database models
+internal/mpesa/       M-Pesa SMS parser and known lenders (pure, unit tested)
 migrations/           Versioned PostgreSQL schema changes
 docs/                 Swagger UI assets
 openapi.yaml          OpenAPI 3 specification
@@ -134,6 +150,7 @@ make build          # build bin/api
 make migrate-up    # apply all pending migrations
 make migrate-down  # roll back the latest migration
 make tidy           # normalize Go dependencies
+go test ./...       # parser, planner and auth tests
 ```
 
 ## Database Migrations

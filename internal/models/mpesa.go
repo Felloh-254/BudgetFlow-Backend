@@ -1,0 +1,112 @@
+package models
+
+import (
+	"encoding/json"
+	"time"
+)
+
+// IncomingSMS is one message the phone forwards. Only messages from the
+// MPESA sender are accepted; the body is parsed and then discarded.
+type IncomingSMS struct {
+	Sender     string    `json:"sender"`
+	Body       string    `json:"body"`
+	ReceivedAt time.Time `json:"received_at"`
+}
+
+// MpesaIngestRequest is the batch body for POST /api/mpesa/messages.
+type MpesaIngestRequest struct {
+	// AccountID is the M-Pesa account to post to. Optional when the user
+	// has exactly one M-Pesa account.
+	AccountID int           `json:"account_id,omitempty"`
+	Messages  []IncomingSMS `json:"messages"`
+}
+
+// Ingest result statuses.
+const (
+	IngestPosted      = "posted"      // recorded in the ledger
+	IngestDuplicate   = "duplicate"   // already recorded (SMS, CSV, Daraja, ...)
+	IngestReview      = "review"      // waiting in the review inbox
+	IngestWaiting     = "waiting"     // needs an earlier message first (e.g. not enough balance yet)
+	IngestReversed    = "reversed"    // reversal applied to the original transaction
+	IngestIgnored     = "ignored"     // not a transaction (promo, failed attempt) or ignored by a rule
+	IngestUnparseable = "unparseable" // looks like a transaction but the format is unknown; keep on device
+	IngestRejected    = "rejected"    // not from the MPESA sender; never processed
+)
+
+// MpesaIngestResult reports what happened to one message, in request order.
+type MpesaIngestResult struct {
+	Index         int    `json:"index"`
+	Status        string `json:"status"`
+	Code          string `json:"code,omitempty"`
+	Kind          string `json:"kind,omitempty"`
+	TransactionID int    `json:"transaction_id,omitempty"`
+	PendingID     int    `json:"pending_id,omitempty"`
+	Detail        string `json:"detail,omitempty"`
+}
+
+// MpesaIngestResponse summarises a batch.
+type MpesaIngestResponse struct {
+	Results []MpesaIngestResult `json:"results"`
+	// Retried counts earlier "waiting" items that posted during this batch.
+	Retried int `json:"retried"`
+	// Drift is the app balance minus the latest SMS balance for the M-Pesa
+	// account, when known. Non-zero means something is missing or extra.
+	Drift *float64 `json:"drift,omitempty"`
+}
+
+// MpesaPending is an item in the review inbox.
+type MpesaPending struct {
+	ID         int             `json:"id"`
+	AccountID  int             `json:"account_id"`
+	Code       string          `json:"code"`
+	Kind       string          `json:"kind"`
+	Reason     string          `json:"reason"` // review | waiting
+	Detail     string          `json:"detail"`
+	Message    json.RawMessage `json:"message"` // parsed fields (mpesa.Message); never the raw SMS
+	OccurredAt time.Time       `json:"occurred_at"`
+	CreatedAt  time.Time       `json:"created_at"`
+	// Suggestion is the treatment the server would apply, for the UI to prefill.
+	Suggestion *MpesaPosting `json:"suggestion,omitempty"`
+}
+
+// MpesaPosting describes how a parsed message becomes a ledger transaction.
+type MpesaPosting struct {
+	Type          string  `json:"type"` // income | expense | transfer
+	Title         string  `json:"title"`
+	Category      string  `json:"category,omitempty"`
+	Amount        float64 `json:"amount"`
+	Fee           float64 `json:"fee"`
+	AccountID     int     `json:"account_id,omitempty"`
+	FromAccountID int     `json:"from_account_id,omitempty"`
+	ToAccountID   int     `json:"to_account_id,omitempty"`
+	Date          string  `json:"date"`
+	Note          string  `json:"note,omitempty"`
+}
+
+// MpesaApproveInput confirms a review item, optionally overriding the
+// suggestion and remembering the choice as a rule.
+type MpesaApproveInput struct {
+	Title    string `json:"title,omitempty"`
+	Category string `json:"category,omitempty"`
+	// TransferAccountID turns the item into a transfer to/from one of the
+	// user's own accounts (e.g. a loan account, a bank Paybill).
+	TransferAccountID int  `json:"transfer_account_id,omitempty"`
+	Remember          bool `json:"remember,omitempty"`
+}
+
+// MpesaRule is a saved "always treat this counterparty like this" rule.
+type MpesaRule struct {
+	ID              int       `json:"id"`
+	MatchKind       string    `json:"match_kind"`  // counterparty | paybill_account
+	MatchValue      string    `json:"match_value"` // upper-case name, or NAME|ACCOUNT
+	Action          string    `json:"action"`      // categorize | transfer | review | ignore
+	Category        string    `json:"category,omitempty"`
+	Title           string    `json:"title,omitempty"`
+	TargetAccountID *int      `json:"target_account_id,omitempty"`
+	CreatedAt       time.Time `json:"created_at"`
+}
+
+// MpesaSettings are per-user ingest preferences.
+type MpesaSettings struct {
+	ReviewAll bool `json:"review_all"`
+}

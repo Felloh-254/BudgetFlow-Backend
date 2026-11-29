@@ -23,6 +23,8 @@ type Transaction struct {
 	Date            string    `json:"date"` // YYYY-MM-DD
 	Note            string    `json:"note"`
 	IdempotencyKey  *string   `json:"idempotency_key,omitempty"`
+	Source          string    `json:"source"`                 // manual | sms | csv | daraja | recurring
+	ExternalRef     string    `json:"external_ref,omitempty"` // M-Pesa transaction code
 	CreatedAt       time.Time `json:"created_at"`
 	UpdatedAt       time.Time `json:"updated_at"`
 }
@@ -76,6 +78,7 @@ type TransactionInput struct {
 	AccountID int     `json:"account_id"`
 	Date      string  `json:"date"`
 	Note      string  `json:"note"`
+	Source    string  `json:"source,omitempty"` // clients may send "csv"; anything else is "manual"
 	// IdempotencyKey is set by the handler from the header, not from JSON
 	IdempotencyKey string `json:"-"`
 }
@@ -90,6 +93,7 @@ type TransferInput struct {
 	ToAccountID   int     `json:"to_account_id"`
 	Date          string  `json:"date"`
 	Note          string  `json:"note"`
+	Source        string  `json:"source,omitempty"`
 	// IdempotencyKey is set by the handler from the header, not from JSON
 	IdempotencyKey string `json:"-"`
 }
