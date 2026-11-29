@@ -42,7 +42,15 @@ func RegisterProtectedRoutes(
 	goalHandler *handler.GoalHandler,
 	recurringHandler *handler.RecurringHandler,
 	mpesaHandler *handler.MpesaHandler,
+	deviceHandler *handler.DeviceHandler,
+	deviceAuth appmw.DeviceAuthenticator,
 ) {
+	// ---- background sync from a connected phone (device token only) ----
+	// Registered before the JWT group so these paths never fall through to it.
+	dev := e.Group("/api/device", middleware.BodyLimit("512K"), appmw.DeviceToken(deviceAuth, logger))
+	dev.GET("/ping", deviceHandler.Ping)
+	dev.POST("/mpesa/messages", deviceHandler.Ingest)
+
 	api := e.Group("/api", appmw.JWT(tokens, logger))
 
 	api.GET("/me", authHandler.Me)
@@ -103,6 +111,11 @@ func RegisterProtectedRoutes(
 	mp.GET("/settings", mpesaHandler.GetSettings)
 	mp.PUT("/settings", mpesaHandler.PutSettings)
 	mp.POST("/accounts/:id/adjust", mpesaHandler.Adjust)
+
+	// ---- connected phones ----
+	api.GET("/devices", deviceHandler.List)
+	api.POST("/devices", deviceHandler.Register)
+	api.DELETE("/devices/:id", deviceHandler.Revoke)
 }
 
 // RegisterMiddleware installs request id, logging, recovery and CORS.

@@ -1115,6 +1115,69 @@ paths:
       responses:
         '200':
           description: Adjusted
+  /api/devices:
+    get:
+      summary: List connected phones
+      tags: [Devices]
+      security:
+      - BearerAuth: []
+      responses:
+        '200':
+          description: Active devices (tokens are never returned here)
+    post:
+      summary: Connect a phone for background M-Pesa SMS sync
+      description: >
+        Returns a device token once. The phone sends it as
+        `Authorization: Device <token>` to /api/device/* routes. The token can only
+        submit M-Pesa messages; only its SHA-256 hash is stored. Max 5 phones.
+      tags: [Devices]
+      security:
+      - BearerAuth: []
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: {type: string, example: My phone}
+                account_id: {type: integer, description: M-Pesa account messages post to}
+      responses:
+        '201':
+          description: Device and its token
+  /api/devices/{id}:
+    delete:
+      summary: Disconnect a phone (revokes its token)
+      tags: [Devices]
+      security:
+      - BearerAuth: []
+      parameters:
+      - {name: id, in: path, required: true, schema: {type: integer}}
+      responses:
+        '200':
+          description: Disconnected
+  /api/device/ping:
+    get:
+      summary: Check a device token (device auth)
+      tags: [Devices]
+      security:
+      - DeviceToken: []
+      responses:
+        '200':
+          description: The device
+        '401':
+          description: Unknown or revoked token
+  /api/device/mpesa/messages:
+    post:
+      summary: Ingest M-Pesa SMS from a connected phone (device auth)
+      description: Same body and response as POST /api/mpesa/messages. Posts to the device's M-Pesa account unless account_id is given.
+      tags: [Devices]
+      security:
+      - DeviceToken: []
+      responses:
+        '200':
+          description: Per-message results
+        '401':
+          description: Unknown or revoked token
 components:
   schemas:
     User:
@@ -1618,6 +1681,11 @@ components:
       scheme: bearer
       bearerFormat: JWT
       description: JWT token obtained from login endpoint
+    DeviceToken:
+      type: apiKey
+      in: header
+      name: Authorization
+      description: 'Device <token>, from POST /api/devices'
 tags:
 - name: System
   description: System health and status
@@ -1637,3 +1705,5 @@ tags:
   description: Financial summaries and reports
 - name: M-Pesa
   description: SMS ingest, review inbox, payee rules and balance drift
+- name: Devices
+  description: Phones connected for background M-Pesa SMS sync

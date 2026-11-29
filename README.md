@@ -109,6 +109,12 @@ Protected endpoints require `Authorization: Bearer <token>`:
 - `GET|POST /api/mpesa/rules`, `DELETE /api/mpesa/rules/:id` - remembered payee rules
 - `GET|PUT /api/mpesa/settings` - review-everything switch
 - `POST /api/mpesa/accounts/:id/adjust` - match an account to its latest SMS balance
+- `GET|POST /api/devices`, `DELETE /api/devices/:id` - connect or disconnect a phone for background sync
+
+Device-token endpoints (`Authorization: Device <token>`), used by the Android app:
+
+- `GET /api/device/ping` - check that a phone's token still works
+- `POST /api/device/mpesa/messages` - the same as `/api/mpesa/messages`, posting to the phone's M-Pesa account
 
 Transaction creation is intentionally split by type. Amounts are supplied as positive values; the API determines the ledger direction from the transaction type. A quick entry only needs `amount`, `account_id`, and `type`; the API defaults the title, category, and date when they are omitted. Notes and fees are optional. Transfers use `from_account_id` and `to_account_id` instead of `account_id`.
 
@@ -122,6 +128,7 @@ The phone forwards SMS from the `MPESA` sender to `POST /api/mpesa/messages`. Th
 - **Mapping.** Received money and deposits become income. Sent money, Paybill, Buy Goods, Pochi la Biashara, withdrawals and airtime become expenses with the fee as `transaction_cost`. M-Shwari moves, Fuliza and known digital lenders (Tala, Branch, KCB M-Pesa, Hustler Fund and others) become transfers against savings or loan accounts. Those accounts are created on first use, and loan accounts may hold a negative balance. Reversals undo the original transaction.
 - **Review inbox.** New payees can be sent for review (`review_all`), and saved rules ("always treat this Paybill account as Rent") apply automatically afterwards. Only the parsed fields of pending items are stored, and they are deleted once handled.
 - **Out-of-order messages.** A message that would take the app balance below zero waits and is retried after each batch, so a backfill that arrives out of order still settles.
+- **Background sync from a phone.** `POST /api/devices` issues a per-phone token. It is shown once and stored only as a SHA-256 hash, can only submit M-Pesa messages, and stays valid until revoked. JWTs expire, so they would stop background sync; device tokens don't. Add `https://localhost` to `CORS_ORIGIN` for the Android app's WebView.
 - **Balance drift.** The balance printed in each SMS is kept, latest value only, as `reported_balance` on the account. The difference from the app balance shows when something was missed, and `/adjust` corrects it.
 
 ## Project Structure
