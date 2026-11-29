@@ -5,6 +5,7 @@ var AllowedAccountTypes = map[string]bool{
 	"cash":         true,
 	"mobile_money": true,
 	"investment":   true,
+	"loan":         true, // balance is negative: money owed to a lender
 }
 
 var AllowedMobileMoneyProviders = map[string]bool{

@@ -8,6 +8,7 @@ import (
 	"net/http"
 
 	"budgetapp/internal/apperr"
+	"budgetapp/internal/auth"
 
 	"github.com/labstack/echo/v4"
 )
@@ -38,6 +39,9 @@ func respondError(c echo.Context, err error) error {
 	case errors.Is(err, apperr.ErrInvalidCredentials):
 		status = http.StatusUnauthorized
 		body = echo.Map{"error": "invalid email or password"}
+	case errors.Is(err, auth.ErrGoogleNotConfigured):
+		status = http.StatusServiceUnavailable
+		body = echo.Map{"error": "Google sign-in is not configured on the server"}
 	case errors.Is(err, apperr.ErrForbidden):
 		status = http.StatusForbidden
 		body = echo.Map{"error": "forbidden"}

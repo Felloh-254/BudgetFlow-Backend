@@ -70,9 +70,15 @@ func run() error {
 	balanceRepo := repository.NewAccountBalanceRepository(pool)
 	goalRepo := repository.NewGoalRepository(pool)
 	recurringRepo := repository.NewRecurringRepository(pool)
+	mpesaRepo := repository.NewMpesaRepository(pool)
+	deviceRepo := repository.NewDeviceRepository(pool)
 
 	// Services (business logic)
-	authService := service.NewAuthService(userRepo, tokens, base)
+	googleVerifier := auth.NewGoogleVerifier(cfg.GoogleClientID)
+	if !googleVerifier.Configured() {
+		base.Warn("GOOGLE_CLIENT_ID not set; Google sign-in is disabled")
+	}
+	authService := service.NewAuthService(userRepo, tokens, googleVerifier, base)
 	budgetService := service.NewBudgetService(budgetRepo, categoryRepo, base)
 	categoryService := service.NewCategoryService(categoryRepo, base)
 	transactionService := service.NewTransactionService(transactionRepo, categoryRepo, accountRepo, ledgerRepo, balanceRepo, pool, base)
@@ -80,6 +86,8 @@ func run() error {
 	accountService := service.NewAccountsService(accountRepo, base)
 	goalService := service.NewGoalService(goalRepo, base)
 	recurringService := service.NewRecurringService(recurringRepo, categoryRepo, transactionService, base)
+	mpesaService := service.NewMpesaService(transactionService, accountRepo, mpesaRepo, base)
+	deviceService := service.NewDeviceService(deviceRepo, accountRepo, base)
 
 	// Handlers (HTTP)
 	authHandler := handler.NewAuthHandler(authService, base)
@@ -90,12 +98,14 @@ func run() error {
 	accountHandler := handler.NewAccountsHandler(accountService)
 	goalHandler := handler.NewGoalHandler(goalService)
 	recurringHandler := handler.NewRecurringHandler(recurringService)
+	mpesaHandler := handler.NewMpesaHandler(mpesaService)
+	deviceHandler := handler.NewDeviceHandler(deviceService, mpesaService)
 
 	e := echo.New()
 	e.HideBanner = true
 	e.HTTPErrorHandler = handler.HTTPErrorHandler
 
-	routes.RegisterMiddleware(e)
+	routes.RegisterMiddleware(e, cfg.CORSOrigins)
 	routes.RegisterHealthCheck(e)
 	routes.RegisterSwaggerUI(e, base)
 	routes.RegisterPublicRoutes(e, authHandler)
@@ -111,6 +121,9 @@ func run() error {
 		summaryHandler,
 		goalHandler,
 		recurringHandler,
+		mpesaHandler,
+		deviceHandler,
+		deviceService,
 	)
 
 	// In-process scheduler for recurring rules. Fires every hour and

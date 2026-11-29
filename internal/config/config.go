@@ -22,6 +22,9 @@ type Config struct {
 	CORSOrigins []string
 	LogLevel    string
 	LogFormat   string
+
+	// GoogleClientID enables POST /api/auth/google when set. Optional.
+	GoogleClientID string
 }
 
 func Load() *Config {
@@ -38,6 +41,8 @@ func Load() *Config {
 		CORSOrigins: splitCSV(mustGetEnv("CORS_ORIGIN")),
 		LogLevel:    mustGetEnv("LOG_LEVEL"),
 		LogFormat:   mustGetEnv("LOG_FORMAT"),
+
+		GoogleClientID: strings.TrimSpace(os.Getenv("GOOGLE_CLIENT_ID")),
 	}
 
 	raw := mustGetEnv("JWT_EXPIRY_HOURS")

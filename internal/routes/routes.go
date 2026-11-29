@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"budgetapp/internal/auth"
 	"budgetapp/internal/handler"
@@ -21,7 +22,10 @@ func RegisterPublicRoutes(
 ) {
 	e.POST("/api/auth/register", authHandler.Register)
 	e.POST("/api/auth/login", authHandler.Login)
-	e.PUT("/api/password/reset", authHandler.ResetPassword)
+	e.POST("/api/auth/google", authHandler.GoogleLogin)
+	// PUT /api/password/reset was removed: it reset any account's password
+	// from just an email address. It returns once an emailed, single-use
+	// reset token flow exists.
 	e.POST("/api/forgot-password", authHandler.ForgotPassword)
 }
 
@@ -37,7 +41,16 @@ func RegisterProtectedRoutes(
 	summaryHandler *handler.SummaryHandler,
 	goalHandler *handler.GoalHandler,
 	recurringHandler *handler.RecurringHandler,
+	mpesaHandler *handler.MpesaHandler,
+	deviceHandler *handler.DeviceHandler,
+	deviceAuth appmw.DeviceAuthenticator,
 ) {
+	// ---- background sync from a connected phone (device token only) ----
+	// Registered before the JWT group so these paths never fall through to it.
+	dev := e.Group("/api/device", middleware.BodyLimit("512K"), appmw.DeviceToken(deviceAuth, logger))
+	dev.GET("/ping", deviceHandler.Ping)
+	dev.POST("/mpesa/messages", deviceHandler.Ingest)
+
 	api := e.Group("/api", appmw.JWT(tokens, logger))
 
 	api.GET("/me", authHandler.Me)
@@ -85,15 +98,51 @@ func RegisterProtectedRoutes(
 	api.POST("/recurring/:id/resume", recurringHandler.SetActive(true))
 	api.DELETE("/recurring/:id", recurringHandler.Delete)
 	api.POST("/recurring/run", recurringHandler.RunDue)
+
+	// ---- M-Pesa SMS ingest, review inbox, rules ----
+	mp := api.Group("/mpesa", middleware.BodyLimit("512K"))
+	mp.POST("/messages", mpesaHandler.Ingest)
+	mp.GET("/pending", mpesaHandler.ListPending)
+	mp.POST("/pending/:id/approve", mpesaHandler.Approve)
+	mp.DELETE("/pending/:id", mpesaHandler.Dismiss)
+	mp.GET("/rules", mpesaHandler.ListRules)
+	mp.POST("/rules", mpesaHandler.SaveRule)
+	mp.DELETE("/rules/:id", mpesaHandler.DeleteRule)
+	mp.GET("/settings", mpesaHandler.GetSettings)
+	mp.PUT("/settings", mpesaHandler.PutSettings)
+	mp.POST("/accounts/:id/adjust", mpesaHandler.Adjust)
+
+	// ---- connected phones ----
+	api.GET("/devices", deviceHandler.List)
+	api.POST("/devices", deviceHandler.Register)
+	api.DELETE("/devices/:id", deviceHandler.Revoke)
 }
 
-func RegisterMiddleware(e *echo.Echo) {
+// RegisterMiddleware installs request id, logging, recovery and CORS.
+// allowedOrigins comes from CORS_ORIGIN (comma separated); "*" allows any
+// origin. The API uses bearer tokens, not cookies, so credentials are off.
+// The Android app's WebView origins (Capacitor) are always allowed, so the
+// app works without extra configuration. Only a page served from the user's
+// own device can use them.
+var appOrigins = []string{"https://localhost", "capacitor://localhost"}
+
+func RegisterMiddleware(e *echo.Echo, allowedOrigins []string) {
+	allowAll := false
+	allowedOrigins = append(append([]string{}, allowedOrigins...), appOrigins...)
+	allowed := make(map[string]bool, len(allowedOrigins))
+	for _, o := range allowedOrigins {
+		if o == "*" {
+			allowAll = true
+		}
+		allowed[strings.TrimRight(o, "/")] = true
+	}
+
 	e.Use(middleware.RequestID())
 	e.Use(middleware.Logger())
 	e.Use(middleware.Recover())
 	e.Use(middleware.CORSWithConfig(middleware.CORSConfig{
 		AllowOriginFunc: func(origin string) (bool, error) {
-			return true, nil
+			return allowAll || allowed[origin], nil
 		},
 		AllowMethods: []string{
 			http.MethodGet,
@@ -106,8 +155,7 @@ func RegisterMiddleware(e *echo.Echo) {
 			echo.HeaderAuthorization,
 			"Idempotency-Key",
 		},
-		ExposeHeaders:    []string{echo.HeaderXRequestID},
-		AllowCredentials: true,
+		ExposeHeaders: []string{echo.HeaderXRequestID},
 	}))
 }
 

@@ -142,10 +142,11 @@ func (s *TransactionService) CreateIncome(ctx context.Context, userID int, in mo
 	}
 
 	return s.createTransactionWithLedgerEntries(ctx, userID, models.Transaction{
-		Type:  "income",
-		Title: strings.TrimSpace(in.Title),
-		Date:  in.Date,
-		Note:  in.Note,
+		Type:   "income",
+		Title:  strings.TrimSpace(in.Title),
+		Date:   in.Date,
+		Note:   in.Note,
+		Source: in.Source,
 	}, []ledgerLine{
 		{AccountID: in.AccountID, Amount: in.Amount, EntryType: "debit"},
 	}, []int{cat.ID}, idempotencyKey)
@@ -176,6 +177,7 @@ func (s *TransactionService) CreateExpense(ctx context.Context, userID int, in m
 		TrxCost: in.TrxCost,
 		Date:    in.Date,
 		Note:    in.Note,
+		Source:  in.Source,
 	}, []ledgerLine{
 		{AccountID: in.AccountID, Amount: -(in.Amount + in.TrxCost), EntryType: "credit"},
 	}, []int{cat.ID}, idempotencyKey)
@@ -204,6 +206,7 @@ func (s *TransactionService) CreateTransfer(ctx context.Context, userID int, in 
 		TrxCost: in.TrxCost,
 		Date:    in.Date,
 		Note:    in.Note,
+		Source:  in.Source,
 	}, []ledgerLine{
 		{AccountID: in.FromAccountID, Amount: -(in.Amount + in.TrxCost), EntryType: "credit"},
 		{AccountID: in.ToAccountID, Amount: in.Amount, EntryType: "debit"},
@@ -242,6 +245,14 @@ func (s *TransactionService) createTransactionWithLedgerEntries(
 		return nil, fmt.Errorf("begin tx: %w", err)
 	}
 	defer tx.Rollback(ctx)
+
+	if txn.Source == "" {
+		txn.Source = "manual"
+	}
+	if txn.ExternalRef == "" && strings.HasPrefix(idempotencyKey, "mpesa:") {
+		// mpesa:<CODE> or mpesa:<CODE>:fuliza -> <CODE>
+		txn.ExternalRef = strings.SplitN(strings.TrimPrefix(idempotencyKey, "mpesa:"), ":", 2)[0]
+	}
 
 	var transactionID int
 	if idempotencyKey != "" {
@@ -291,13 +302,13 @@ func (s *TransactionService) createTransactionWithLedgerEntries(
 			return nil, fmt.Errorf("insert ledger entry %d/%d (transaction=%d): %w", i+1, len(entries), transactionID, err)
 		}
 
-		currentBalance, version, err := s.balances.GetBalanceForUpdateTx(ctx, tx, e.AccountID)
+		currentBalance, version, allowNegative, err := s.balances.GetBalanceForUpdateTx(ctx, tx, e.AccountID)
 		if err != nil {
 			return nil, fmt.Errorf("select balance (account=%d): %w", e.AccountID, err)
 		}
 
 		newBalance := currentBalance + e.Amount
-		if newBalance < 0 {
+		if newBalance < 0 && !allowNegative {
 			return nil, apperr.ErrInsufficientFunds
 		}
 		s.log.DebugContext(ctx, "updating balance",
@@ -412,13 +423,13 @@ func (s *TransactionService) Delete(ctx context.Context, transactionID, userID i
 	}
 
 	for _, entry := range entries {
-		currentBalance, version, err := s.balances.GetBalanceForUpdateTx(ctx, tx, entry.AccountID)
+		currentBalance, version, allowNegative, err := s.balances.GetBalanceForUpdateTx(ctx, tx, entry.AccountID)
 		if err != nil {
 			return fmt.Errorf("select balance (account=%d): %w", entry.AccountID, err)
 		}
 
 		newBalance := currentBalance - entry.Amount
-		if newBalance < 0 {
+		if newBalance < 0 && !allowNegative {
 			return apperr.ErrInsufficientFunds
 		}
 		s.log.DebugContext(ctx, "reversing ledger entry",
@@ -519,6 +530,7 @@ func normalizeTransactionInput(in models.TransactionInput, transactionType strin
 		in.Category = defaultTransactionCategory(transactionType)
 	}
 	in.Note = strings.TrimSpace(in.Note)
+	in.Source = clientSource(in.Source)
 	return in
 }
 
@@ -528,7 +540,17 @@ func normalizeTransferInput(in models.TransferInput) models.TransferInput {
 		in.Title = "Transfer"
 	}
 	in.Note = strings.TrimSpace(in.Note)
+	in.Source = clientSource(in.Source)
 	return in
+}
+
+// clientSource limits what API clients may claim as a transaction's origin.
+// "sms" and "daraja" are set only by the server-side ingest paths.
+func clientSource(s string) string {
+	if strings.TrimSpace(strings.ToLower(s)) == "csv" {
+		return "csv"
+	}
+	return "manual"
 }
 
 func defaultTransactionTitle(transactionType string) string {

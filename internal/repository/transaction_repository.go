@@ -31,6 +31,8 @@ const enrichedTransactionSelect = `
 		to_char(t.date, 'YYYY-MM-DD') as date, 
 		t.note, 
 		t.idempotency_key, 
+		t.source,
+		COALESCE(t.external_ref, ''),
 		t.created_at, 
 		t.updated_at,
 		COALESCE(
@@ -58,7 +60,7 @@ func scanEnrichedTransaction(row interface{ Scan(dest ...any) error }) (*models.
 	var idempKey sql.NullString
 	var catID, accID, fromAccID, toAccID sql.NullInt64
 	err := row.Scan(
-		&t.ID, &t.UserID, &t.Type, &t.Title, &t.TrxCost, &t.Date, &t.Note, &idempKey, &t.CreatedAt, &t.UpdatedAt,
+		&t.ID, &t.UserID, &t.Type, &t.Title, &t.TrxCost, &t.Date, &t.Note, &idempKey, &t.Source, &t.ExternalRef, &t.CreatedAt, &t.UpdatedAt,
 		&t.Amount, &t.Category, &catID, &accID, &t.AccountName,
 		&fromAccID, &t.FromAccountName, &toAccID, &t.ToAccountName,
 	)
@@ -205,11 +207,11 @@ func (r *TransactionRepository) CreateTx(ctx context.Context, tx pgx.Tx, userID 
 
 	var transactionID int
 	err := tx.QueryRow(ctx,
-		`INSERT INTO transactions_v2 (user_id, type, title, date, note, transaction_cost, idempotency_key)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7)
+		`INSERT INTO transactions_v2 (user_id, type, title, date, note, transaction_cost, idempotency_key, source, external_ref)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULLIF($9, ''))
 		 ON CONFLICT (user_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
 		 RETURNING id`,
-		userID, txn.Type, txn.Title, txn.Date, txn.Note, txn.TrxCost, idempotencyKeyParam,
+		userID, txn.Type, txn.Title, txn.Date, txn.Note, txn.TrxCost, idempotencyKeyParam, txn.Source, txn.ExternalRef,
 	).Scan(&transactionID)
 	return transactionID, err
 }

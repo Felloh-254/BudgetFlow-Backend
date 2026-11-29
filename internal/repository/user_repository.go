@@ -105,3 +105,56 @@ func (r *UserRepository) ResetPassword(ctx context.Context, id int, newPasswordH
 	log.Printf("[repo.user] ResetPassword: OK user_id=%d", id)
 	return nil
 }
+
+// FindByGoogleSub returns the user linked to a Google account id.
+func (r *UserRepository) FindByGoogleSub(ctx context.Context, sub string) (*models.User, error) {
+	var u models.User
+	err := r.db.QueryRow(ctx,
+		`SELECT id, email, password_hash, name, created_at FROM users WHERE google_sub = $1`,
+		sub,
+	).Scan(&u.ID, &u.Email, &u.PasswordHash, &u.Name, &u.CreatedAt)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, apperr.ErrNotFound
+		}
+		return nil, err
+	}
+	return &u, nil
+}
+
+// LinkGoogle attaches a Google account id to an existing user.
+func (r *UserRepository) LinkGoogle(ctx context.Context, userID int, sub string) error {
+	result, err := r.db.Exec(ctx,
+		`UPDATE users SET google_sub = $1 WHERE id = $2 AND (google_sub IS NULL OR google_sub = $1)`,
+		sub, userID,
+	)
+	if err != nil {
+		if isUniqueViolation(err) {
+			return apperr.ErrForbidden
+		}
+		return err
+	}
+	if result.RowsAffected() == 0 {
+		// The user is already linked to a different Google account.
+		return apperr.ErrForbidden
+	}
+	return nil
+}
+
+// CreateGoogleUser creates a user who signs in only with Google.
+func (r *UserRepository) CreateGoogleUser(ctx context.Context, email, name, sub string) (*models.User, error) {
+	var u models.User
+	err := r.db.QueryRow(ctx,
+		`INSERT INTO users (email, password_hash, name, google_sub)
+		 VALUES ($1, '', $2, $3)
+		 RETURNING id, email, password_hash, name, created_at`,
+		email, name, sub,
+	).Scan(&u.ID, &u.Email, &u.PasswordHash, &u.Name, &u.CreatedAt)
+	if err != nil {
+		if isUniqueViolation(err) {
+			return nil, apperr.ErrDuplicateEmail
+		}
+		return nil, err
+	}
+	return &u, nil
+}

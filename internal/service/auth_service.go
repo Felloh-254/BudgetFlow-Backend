@@ -5,6 +5,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -18,15 +19,67 @@ import (
 type AuthService struct {
 	users  *repository.UserRepository
 	tokens *auth.TokenManager
+	google *auth.GoogleVerifier
 	log    *slog.Logger
 }
 
-func NewAuthService(users *repository.UserRepository, tokens *auth.TokenManager, log *slog.Logger) *AuthService {
+func NewAuthService(users *repository.UserRepository, tokens *auth.TokenManager, google *auth.GoogleVerifier, log *slog.Logger) *AuthService {
 	return &AuthService{
 		users:  users,
 		tokens: tokens,
+		google: google,
 		log:    log.With("component", "service.auth"),
 	}
+}
+
+// GoogleLogin verifies a Google ID token and signs the user in, creating the
+// account on first use. An existing email/password account with the same
+// (Google-verified) email is linked rather than duplicated.
+func (s *AuthService) GoogleLogin(ctx context.Context, credential string) (*models.User, string, error) {
+	if !s.google.Configured() {
+		return nil, "", auth.ErrGoogleNotConfigured
+	}
+	if strings.TrimSpace(credential) == "" {
+		return nil, "", apperr.Validation("credential is required")
+	}
+
+	id, err := s.google.Verify(ctx, credential)
+	if err != nil {
+		s.log.WarnContext(ctx, "google token rejected", "error", err)
+		return nil, "", apperr.ErrInvalidCredentials
+	}
+
+	user, err := s.users.FindByGoogleSub(ctx, id.Subject)
+	if errors.Is(err, apperr.ErrNotFound) {
+		email := strings.ToLower(strings.TrimSpace(id.Email))
+		user, err = s.users.FindByEmail(ctx, email)
+		switch {
+		case err == nil:
+			if err := s.users.LinkGoogle(ctx, user.ID, id.Subject); err != nil {
+				return nil, "", fmt.Errorf("link google account: %w", err)
+			}
+		case errors.Is(err, apperr.ErrNotFound):
+			name := strings.TrimSpace(id.Name)
+			if name == "" {
+				name = strings.Split(email, "@")[0]
+			}
+			user, err = s.users.CreateGoogleUser(ctx, email, name, id.Subject)
+			if err != nil {
+				return nil, "", fmt.Errorf("create google user: %w", err)
+			}
+		default:
+			return nil, "", fmt.Errorf("find user by email: %w", err)
+		}
+	} else if err != nil {
+		return nil, "", fmt.Errorf("find user by google sub: %w", err)
+	}
+
+	token, err := s.tokens.Generate(user.ID)
+	if err != nil {
+		return nil, "", fmt.Errorf("generate token: %w", err)
+	}
+	s.log.InfoContext(ctx, "user logged in with google", "user_id", user.ID)
+	return user, token, nil
 }
 
 func (s *AuthService) Register(ctx context.Context, email, password, name string) (*models.User, string, error) {
@@ -73,7 +126,7 @@ func (s *AuthService) Login(ctx context.Context, email, password string) (*model
 		return nil, "", apperr.ErrInvalidCredentials
 	}
 
-	if !auth.CheckPassword(password, user.PasswordHash) {
+	if user.PasswordHash == "" || !auth.CheckPassword(password, user.PasswordHash) {
 		s.log.WarnContext(ctx, "login failed", "email", email, "reason", "password mismatch")
 		return nil, "", apperr.ErrInvalidCredentials
 	}

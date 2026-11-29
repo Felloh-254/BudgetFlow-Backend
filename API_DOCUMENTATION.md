@@ -48,7 +48,7 @@ Located in `RegisterPublicRoutes()`:
 - `POST /api/auth/register` - Create new user account
 - `POST /api/auth/login` - Authenticate and get JWT token
 - `POST /api/forgot-password` - Request password reset
-- `PUT /api/password/reset` - Reset password with token
+- `POST /api/auth/google` - Sign in with a Google ID token
 
 ### Protected Routes (JWT Authentication Required)
 Located in `RegisterProtectedRoutes()`:

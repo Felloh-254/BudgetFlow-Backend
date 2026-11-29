@@ -66,6 +66,21 @@ func (h *AuthHandler) Login(c echo.Context) error {
 	return c.JSON(http.StatusOK, models.AuthResponse{Token: token, User: user.Public()})
 }
 
+// GoogleLogin exchanges a Google Identity Services credential for our JWT.
+func (h *AuthHandler) GoogleLogin(c echo.Context) error {
+	var req struct {
+		Credential string `json:"credential"`
+	}
+	if err := c.Bind(&req); err != nil {
+		return c.JSON(http.StatusBadRequest, echo.Map{"error": "invalid request body"})
+	}
+	user, token, err := h.auth.GoogleLogin(c.Request().Context(), req.Credential)
+	if err != nil {
+		return respondError(c, err)
+	}
+	return c.JSON(http.StatusOK, models.AuthResponse{Token: token, User: user.Public()})
+}
+
 func (h *AuthHandler) Me(c echo.Context) error {
 	userID := currentUserID(c)
 	ctx := c.Request().Context()

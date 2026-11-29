@@ -29,10 +29,14 @@ PORT=8080
 DATABASE_URL=postgres://user:password@localhost:5432/budgetflow?sslmode=disable
 JWT_SECRET=replace-with-a-long-random-secret
 JWT_EXPIRY_HOURS=24
-CORS_ORIGINS=http://localhost:5173
+CORS_ORIGIN=http://localhost:5173,https://localhost
+LOG_LEVEL=info
+LOG_FORMAT=text
+# Optional: enables POST /api/auth/google
+GOOGLE_CLIENT_ID=your-client-id.apps.googleusercontent.com
 ```
 
-`DATABASE_URL` and `JWT_SECRET` are required. The other values have defaults, but setting them explicitly makes local setup easier to understand. URL-encode special characters in database usernames and passwords.
+`PORT`, `DATABASE_URL`, `JWT_SECRET`, `JWT_EXPIRY_HOURS`, `CORS_ORIGIN`, `LOG_LEVEL` and `LOG_FORMAT` are required; the server refuses to start without them. `CORS_ORIGIN` is a comma-separated list of allowed browser origins (`*` allows any). The Android app's WebView origin (`https://localhost`) is always allowed, so you don't need to add it. `GOOGLE_CLIENT_ID` must be the same OAuth client id the frontend uses as `VITE_GOOGLE_CLIENT_ID`. URL-encode special characters in database usernames and passwords.
 
 3. Create the PostgreSQL database named in `DATABASE_URL`.
 4. Apply the schema:
@@ -86,8 +90,8 @@ Public endpoints:
 
 - `POST /api/auth/register` - create an account
 - `POST /api/auth/login` - receive a JWT
-- `POST /api/forgot-password` - request a password reset
-- `PUT /api/password/reset` - reset a password
+- `POST /api/auth/google` - sign in with a Google ID token
+- `POST /api/forgot-password` - request a password reset (email delivery not implemented yet)
 
 Protected endpoints require `Authorization: Bearer <token>`:
 
@@ -100,10 +104,32 @@ Protected endpoints require `Authorization: Bearer <token>`:
 - `POST /api/transactions/transfer` - transfer money between accounts
 - `DELETE /api/transactions/:id` - delete a transaction and reverse its ledger effects
 - `GET /api/summary` - financial summary
+- `POST /api/mpesa/messages` - ingest a batch of M-Pesa SMS
+- `GET /api/mpesa/pending`, `POST /api/mpesa/pending/:id/approve`, `DELETE /api/mpesa/pending/:id` - review inbox
+- `GET|POST /api/mpesa/rules`, `DELETE /api/mpesa/rules/:id` - remembered payee rules
+- `GET|PUT /api/mpesa/settings` - review-everything switch
+- `POST /api/mpesa/accounts/:id/adjust` - match an account to its latest SMS balance
+- `GET|POST /api/devices`, `DELETE /api/devices/:id` - connect or disconnect a phone for background sync
+
+Device-token endpoints (`Authorization: Device <token>`), used by the Android app:
+
+- `GET /api/device/ping` - check that a phone's token still works
+- `POST /api/device/mpesa/messages` - the same as `/api/mpesa/messages`, posting to the phone's M-Pesa account
 
 Transaction creation is intentionally split by type. Amounts are supplied as positive values; the API determines the ledger direction from the transaction type. A quick entry only needs `amount`, `account_id`, and `type`; the API defaults the title, category, and date when they are omitted. Notes and fees are optional. Transfers use `from_account_id` and `to_account_id` instead of `account_id`.
 
 The `Idempotency-Key` header is optional. Clients that may retry a request should provide one; the backend safely accepts simple form submissions without making users manage request identifiers.
+
+## M-Pesa SMS Sync
+
+The phone forwards SMS from the `MPESA` sender to `POST /api/mpesa/messages`. The backend parses them (`internal/mpesa`), records them through the same ledger path as manual entries, and discards the text. Nothing from other senders is processed, and raw message text is never stored or logged.
+
+- **No duplicates.** The M-Pesa transaction code is the idempotency key (`mpesa:<CODE>`). SMS capture, inbox backfill, CSV statement import and Daraja callbacks all use it, so the same transaction is only recorded once.
+- **Mapping.** Received money and deposits become income. Sent money, Paybill, Buy Goods, Pochi la Biashara, withdrawals and airtime become expenses with the fee as `transaction_cost`. M-Shwari moves, Fuliza and known digital lenders (Tala, Branch, KCB M-Pesa, Hustler Fund and others) become transfers against savings or loan accounts. Those accounts are created on first use, and loan accounts may hold a negative balance. Reversals undo the original transaction.
+- **Review inbox.** New payees can be sent for review (`review_all`), and saved rules ("always treat this Paybill account as Rent") apply automatically afterwards. Only the parsed fields of pending items are stored, and they are deleted once handled.
+- **Out-of-order messages.** A message that would take the app balance below zero waits and is retried after each batch, so a backfill that arrives out of order still settles.
+- **Background sync from a phone.** `POST /api/devices` issues a per-phone token. It is shown once and stored only as a SHA-256 hash, can only submit M-Pesa messages, and stays valid until revoked. JWTs expire, so they would stop background sync; device tokens don't.
+- **Balance drift.** The balance printed in each SMS is kept, latest value only, as `reported_balance` on the account. The difference from the app balance shows when something was missed, and `/adjust` corrects it.
 
 ## Project Structure
 
@@ -115,6 +141,7 @@ internal/handler/     HTTP request and response handling
 internal/service/     Business rules
 internal/repository/  PostgreSQL data access and ledger operations
 internal/models/      API and database models
+internal/mpesa/       M-Pesa SMS parser and known lenders (pure, unit tested)
 migrations/           Versioned PostgreSQL schema changes
 docs/                 Swagger UI assets
 openapi.yaml          OpenAPI 3 specification
@@ -130,6 +157,7 @@ make build          # build bin/api
 make migrate-up    # apply all pending migrations
 make migrate-down  # roll back the latest migration
 make tidy           # normalize Go dependencies
+go test ./...       # parser, planner and auth tests
 ```
 
 ## Database Migrations
