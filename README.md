@@ -36,7 +36,7 @@ LOG_FORMAT=text
 GOOGLE_CLIENT_ID=your-client-id.apps.googleusercontent.com
 ```
 
-`PORT`, `DATABASE_URL`, `JWT_SECRET`, `JWT_EXPIRY_HOURS`, `CORS_ORIGIN`, `LOG_LEVEL` and `LOG_FORMAT` are required; the server refuses to start without them. `CORS_ORIGIN` is a comma-separated list of allowed browser origins (`*` allows any). Include `https://localhost` for the Android app, which runs the frontend inside a WebView on that origin. `GOOGLE_CLIENT_ID` must be the same OAuth client id the frontend uses as `VITE_GOOGLE_CLIENT_ID`. URL-encode special characters in database usernames and passwords.
+`PORT`, `DATABASE_URL`, `JWT_SECRET`, `JWT_EXPIRY_HOURS`, `CORS_ORIGIN`, `LOG_LEVEL` and `LOG_FORMAT` are required; the server refuses to start without them. `CORS_ORIGIN` is a comma-separated list of allowed browser origins (`*` allows any). The Android app's WebView origin (`https://localhost`) is always allowed, so you don't need to add it. `GOOGLE_CLIENT_ID` must be the same OAuth client id the frontend uses as `VITE_GOOGLE_CLIENT_ID`. URL-encode special characters in database usernames and passwords.
 
 3. Create the PostgreSQL database named in `DATABASE_URL`.
 4. Apply the schema:
@@ -128,7 +128,7 @@ The phone forwards SMS from the `MPESA` sender to `POST /api/mpesa/messages`. Th
 - **Mapping.** Received money and deposits become income. Sent money, Paybill, Buy Goods, Pochi la Biashara, withdrawals and airtime become expenses with the fee as `transaction_cost`. M-Shwari moves, Fuliza and known digital lenders (Tala, Branch, KCB M-Pesa, Hustler Fund and others) become transfers against savings or loan accounts. Those accounts are created on first use, and loan accounts may hold a negative balance. Reversals undo the original transaction.
 - **Review inbox.** New payees can be sent for review (`review_all`), and saved rules ("always treat this Paybill account as Rent") apply automatically afterwards. Only the parsed fields of pending items are stored, and they are deleted once handled.
 - **Out-of-order messages.** A message that would take the app balance below zero waits and is retried after each batch, so a backfill that arrives out of order still settles.
-- **Background sync from a phone.** `POST /api/devices` issues a per-phone token. It is shown once and stored only as a SHA-256 hash, can only submit M-Pesa messages, and stays valid until revoked. JWTs expire, so they would stop background sync; device tokens don't. Add `https://localhost` to `CORS_ORIGIN` for the Android app's WebView.
+- **Background sync from a phone.** `POST /api/devices` issues a per-phone token. It is shown once and stored only as a SHA-256 hash, can only submit M-Pesa messages, and stays valid until revoked. JWTs expire, so they would stop background sync; device tokens don't.
 - **Balance drift.** The balance printed in each SMS is kept, latest value only, as `reported_balance` on the account. The difference from the app balance shows when something was missed, and `/adjust` corrects it.
 
 ## Project Structure

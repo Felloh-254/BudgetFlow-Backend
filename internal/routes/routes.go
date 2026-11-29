@@ -121,9 +121,14 @@ func RegisterProtectedRoutes(
 // RegisterMiddleware installs request id, logging, recovery and CORS.
 // allowedOrigins comes from CORS_ORIGIN (comma separated); "*" allows any
 // origin. The API uses bearer tokens, not cookies, so credentials are off.
-// For the Android app add https://localhost (Capacitor's WebView origin).
+// The Android app's WebView origins (Capacitor) are always allowed, so the
+// app works without extra configuration. Only a page served from the user's
+// own device can use them.
+var appOrigins = []string{"https://localhost", "capacitor://localhost"}
+
 func RegisterMiddleware(e *echo.Echo, allowedOrigins []string) {
 	allowAll := false
+	allowedOrigins = append(append([]string{}, allowedOrigins...), appOrigins...)
 	allowed := make(map[string]bool, len(allowedOrigins))
 	for _, o := range allowedOrigins {
 		if o == "*" {
