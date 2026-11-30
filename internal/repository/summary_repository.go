@@ -31,7 +31,7 @@ func (r *SummaryRepository) Totals(ctx context.Context, userID int) (income, exp
 				CASE WHEN t.type = 'expense' AND le.amount < 0 THEN ABS(le.amount) ELSE 0 END AS expense
 			FROM transactions_v2 t
 			JOIN ledger_entries le ON le.transaction_id = t.id
-			WHERE t.user_id = $1
+			WHERE t.user_id = $1 AND t.fundraiser_id IS NULL
 			UNION ALL
 			SELECT
 				CASE WHEN type = 'income' THEN amount ELSE 0 END AS income,
@@ -67,7 +67,7 @@ func (r *SummaryRepository) BudgetStats(ctx context.Context, userID int, month s
 			FROM transactions_v2 t
 			JOIN transaction_categories tc ON tc.transaction_id = t.id
 			JOIN ledger_entries le ON le.transaction_id = t.id AND le.amount < 0
-			WHERE t.type = 'expense'
+			WHERE t.type = 'expense' AND t.fundraiser_id IS NULL
 			UNION ALL
 			SELECT category_id, user_id,
 			       to_char(date, 'YYYY-MM') AS txn_month,
@@ -115,7 +115,7 @@ func (r *SummaryRepository) MonthlyData(ctx context.Context, userID, months int)
 				CASE WHEN t.type = 'expense' AND le.amount < 0 THEN ABS(le.amount) ELSE 0 END AS expense
 			FROM transactions_v2 t
 			JOIN ledger_entries le ON le.transaction_id = t.id
-			WHERE t.user_id = $1 AND ((t.type = 'income' AND le.amount > 0) OR (t.type = 'expense' AND le.amount < 0))
+			WHERE t.user_id = $1 AND t.fundraiser_id IS NULL AND ((t.type = 'income' AND le.amount > 0) OR (t.type = 'expense' AND le.amount < 0))
 			UNION ALL
 			SELECT to_char(date_trunc('month', date), 'YYYY-MM') AS month,
 				CASE WHEN type = 'income' THEN amount ELSE 0 END AS income,

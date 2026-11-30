@@ -1179,6 +1179,282 @@ paths:
           description: Per-message results
         '401':
           description: Unknown or revoked token
+  /api/fundraisers:
+    get:
+      summary: List fundraisers you organise or are treasurer of (with stats)
+      tags: [Fundraisers]
+      security:
+      - BearerAuth: []
+      responses:
+        '200':
+          description: The updated fundraiser detail (fundraiser with stats, members, pledges, contributions, expenses)
+    post:
+      summary: Create a fundraiser
+      description: Creates its own ledger account. Contributions and expenses never appear in personal summaries.
+      tags: [Fundraisers]
+      security:
+      - BearerAuth: []
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                title: {type: string}
+                description: {type: string}
+                target_amount: {type: number}
+                deadline: {type: string}
+                collection_method: {type: string}
+                collection_number: {type: string}
+                collection_account: {type: string}
+                held_in_account_id: {type: integer}
+                sms_capture: {type: string}
+      responses:
+        '200':
+          description: The updated fundraiser detail (fundraiser with stats, members, pledges, contributions, expenses)
+  /api/fundraisers/{id}:
+    get:
+      summary: Fundraiser detail
+      tags: [Fundraisers]
+      security:
+      - BearerAuth: []
+      parameters:
+      - {name: id, in: path, required: true, schema: {type: integer}}
+      responses:
+        '200':
+          description: The updated fundraiser detail (fundraiser with stats, members, pledges, contributions, expenses)
+    put:
+      summary: Update a fundraiser (organizer only)
+      description: held_in_account_id -1 clears it; status active|closed; sms_capture off|pledgers|all
+      tags: [Fundraisers]
+      security:
+      - BearerAuth: []
+      parameters:
+      - {name: id, in: path, required: true, schema: {type: integer}}
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                title: {type: string}
+                target_amount: {type: number}
+                status: {type: string}
+                held_in_account_id: {type: integer}
+                sms_capture: {type: string}
+                public_enabled: {type: boolean}
+                show_contributor_names: {type: boolean}
+      responses:
+        '200':
+          description: The updated fundraiser detail (fundraiser with stats, members, pledges, contributions, expenses)
+    delete:
+      summary: Delete an empty fundraiser (organizer only)
+      tags: [Fundraisers]
+      security:
+      - BearerAuth: []
+      parameters:
+      - {name: id, in: path, required: true, schema: {type: integer}}
+      responses:
+        '200':
+          description: The updated fundraiser detail (fundraiser with stats, members, pledges, contributions, expenses)
+  /api/fundraisers/{id}/members:
+    post:
+      summary: Add a treasurer by email (organizer only)
+      tags: [Fundraisers]
+      security:
+      - BearerAuth: []
+      parameters:
+      - {name: id, in: path, required: true, schema: {type: integer}}
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                email: {type: string}
+                role: {type: string}
+      responses:
+        '200':
+          description: The updated fundraiser detail (fundraiser with stats, members, pledges, contributions, expenses)
+  /api/fundraisers/{id}/members/{userId}:
+    delete:
+      summary: Remove a treasurer, or leave
+      tags: [Fundraisers]
+      security:
+      - BearerAuth: []
+      parameters:
+      - {name: id, in: path, required: true, schema: {type: integer}}
+      - {name: userId, in: path, required: true, schema: {type: integer}}
+      responses:
+        '200':
+          description: The updated fundraiser detail (fundraiser with stats, members, pledges, contributions, expenses)
+  /api/fundraisers/{id}/pledges:
+    post:
+      summary: Add a pledge
+      description: Gets a reference CODE-N that can be typed as a Paybill account number.
+      tags: [Fundraisers]
+      security:
+      - BearerAuth: []
+      parameters:
+      - {name: id, in: path, required: true, schema: {type: integer}}
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: {type: string}
+                phone: {type: string}
+                amount: {type: number}
+                note: {type: string}
+      responses:
+        '200':
+          description: The updated fundraiser detail (fundraiser with stats, members, pledges, contributions, expenses)
+  /api/fundraisers/{id}/pledges/{pid}:
+    put:
+      summary: Edit a pledge
+      tags: [Fundraisers]
+      security:
+      - BearerAuth: []
+      parameters:
+      - {name: id, in: path, required: true, schema: {type: integer}}
+      - {name: pid, in: path, required: true, schema: {type: integer}}
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: {type: string}
+                phone: {type: string}
+                amount: {type: number}
+                note: {type: string}
+      responses:
+        '200':
+          description: The updated fundraiser detail (fundraiser with stats, members, pledges, contributions, expenses)
+    delete:
+      summary: Delete a pledge
+      tags: [Fundraisers]
+      security:
+      - BearerAuth: []
+      parameters:
+      - {name: id, in: path, required: true, schema: {type: integer}}
+      - {name: pid, in: path, required: true, schema: {type: integer}}
+      responses:
+        '200':
+          description: The updated fundraiser detail (fundraiser with stats, members, pledges, contributions, expenses)
+  /api/fundraisers/{id}/contributions:
+    post:
+      summary: Record a contribution
+      description: Auto-matched to a pledge by reference or phone. The M-Pesa code is the idempotency key.
+      tags: [Fundraisers]
+      security:
+      - BearerAuth: []
+      parameters:
+      - {name: id, in: path, required: true, schema: {type: integer}}
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                amount: {type: number}
+                contributor_name: {type: string}
+                phone: {type: string}
+                method: {type: string}
+                mpesa_code: {type: string}
+                account_ref: {type: string}
+                date: {type: string}
+                pledge_id: {type: integer}
+      responses:
+        '200':
+          description: The updated fundraiser detail (fundraiser with stats, members, pledges, contributions, expenses)
+  /api/fundraisers/{id}/contributions/{cid}:
+    delete:
+      summary: Remove a contribution (reverses its ledger entry)
+      tags: [Fundraisers]
+      security:
+      - BearerAuth: []
+      parameters:
+      - {name: id, in: path, required: true, schema: {type: integer}}
+      - {name: cid, in: path, required: true, schema: {type: integer}}
+      responses:
+        '200':
+          description: The updated fundraiser detail (fundraiser with stats, members, pledges, contributions, expenses)
+  /api/fundraisers/{id}/contributions/{cid}/match:
+    post:
+      summary: Match a contribution to a pledge by hand (pledge_id 0 unmatches)
+      tags: [Fundraisers]
+      security:
+      - BearerAuth: []
+      parameters:
+      - {name: id, in: path, required: true, schema: {type: integer}}
+      - {name: cid, in: path, required: true, schema: {type: integer}}
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                pledge_id: {type: integer}
+      responses:
+        '200':
+          description: The updated fundraiser detail (fundraiser with stats, members, pledges, contributions, expenses)
+  /api/fundraisers/{id}/expenses:
+    post:
+      summary: Record an expense
+      tags: [Fundraisers]
+      security:
+      - BearerAuth: []
+      parameters:
+      - {name: id, in: path, required: true, schema: {type: integer}}
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                amount: {type: number}
+                fee: {type: number}
+                description: {type: string}
+                paid_to: {type: string}
+                spent_on: {type: string}
+                receipt_url: {type: string}
+                notes: {type: string}
+                mpesa_code: {type: string}
+      responses:
+        '200':
+          description: The updated fundraiser detail (fundraiser with stats, members, pledges, contributions, expenses)
+  /api/fundraisers/{id}/expenses/{eid}:
+    delete:
+      summary: Remove an expense
+      tags: [Fundraisers]
+      security:
+      - BearerAuth: []
+      parameters:
+      - {name: id, in: path, required: true, schema: {type: integer}}
+      - {name: eid, in: path, required: true, schema: {type: integer}}
+      responses:
+        '200':
+          description: The updated fundraiser detail (fundraiser with stats, members, pledges, contributions, expenses)
+  /api/fundraisers/{id}/move-transaction:
+    post:
+      summary: Move a personal income/expense (e.g. an M-Pesa SMS) into the fundraiser (organizer only)
+      tags: [Fundraisers]
+      security:
+      - BearerAuth: []
+      parameters:
+      - {name: id, in: path, required: true, schema: {type: integer}}
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                transaction_id: {type: integer}
+      responses:
+        '200':
+          description: The updated fundraiser detail (fundraiser with stats, members, pledges, contributions, expenses)
 components:
   schemas:
     User:
@@ -1728,3 +2004,5 @@ tags:
   description: SMS ingest, review inbox, payee rules and balance drift
 - name: Devices
   description: Phones connected for background M-Pesa SMS sync
+- name: Fundraisers
+  description: Harambee accountability - pledges, contributions, expenses

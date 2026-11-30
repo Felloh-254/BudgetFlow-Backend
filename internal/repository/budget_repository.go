@@ -32,7 +32,7 @@ const budgetSelectWithSpent = `
 		FROM transactions_v2 t
 		JOIN transaction_categories tc ON tc.transaction_id = t.id
 		JOIN ledger_entries le ON le.transaction_id = t.id AND le.amount < 0
-		WHERE t.type = 'expense'
+		WHERE t.type = 'expense' AND t.fundraiser_id IS NULL
 		UNION ALL
 		SELECT category_id, user_id,
 		       to_char(date, 'YYYY-MM') AS txn_month,
@@ -59,7 +59,7 @@ const budgetSelectWithSpentMonth = `
 		FROM transactions_v2 t
 		JOIN transaction_categories tc ON tc.transaction_id = t.id
 		JOIN ledger_entries le ON le.transaction_id = t.id AND le.amount < 0
-		WHERE t.type = 'expense'
+		WHERE t.type = 'expense' AND t.fundraiser_id IS NULL
 		UNION ALL
 		SELECT category_id, user_id,
 		       to_char(date, 'YYYY-MM') AS txn_month,

@@ -90,8 +90,11 @@ type MpesaApproveInput struct {
 	Category string `json:"category,omitempty"`
 	// TransferAccountID turns the item into a transfer to/from one of the
 	// user's own accounts (e.g. a loan account, a bank Paybill).
-	TransferAccountID int  `json:"transfer_account_id,omitempty"`
-	Remember          bool `json:"remember,omitempty"`
+	TransferAccountID int `json:"transfer_account_id,omitempty"`
+	// FundraiserID records the item in a fundraiser you organise instead:
+	// money in becomes a contribution, money out an expense.
+	FundraiserID int  `json:"fundraiser_id,omitempty"`
+	Remember     bool `json:"remember,omitempty"`
 }
 
 // MpesaRule is a saved "always treat this counterparty like this" rule.

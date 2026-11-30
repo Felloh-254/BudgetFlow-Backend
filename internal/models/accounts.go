@@ -18,9 +18,13 @@ type Account struct {
 	// to detect drift between the app and the real account.
 	ReportedBalance *float64   `json:"reported_balance,omitempty"`
 	ReportedAt      *time.Time `json:"reported_at,omitempty"`
-	CreatedAt       time.Time  `json:"created_at"`
-	UpdatedAt       time.Time  `json:"updated_at"`
-	Currency        string     `json:"currency"`
+	// Money in this account that belongs to fundraisers you organise
+	// (contributions received on your own M-Pesa). It is part of the real
+	// balance the SMS reports, but not your money.
+	HeldBalance float64   `json:"held_balance,omitempty"`
+	CreatedAt   time.Time `json:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at"`
+	Currency    string    `json:"currency"`
 }
 
 type AccountInput struct {

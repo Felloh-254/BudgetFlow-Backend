@@ -110,6 +110,8 @@ Protected endpoints require `Authorization: Bearer <token>`:
 - `GET|PUT /api/mpesa/settings` - review-everything switch
 - `POST /api/mpesa/accounts/:id/adjust` - match an account to its latest SMS balance
 - `GET|POST /api/devices`, `DELETE /api/devices/:id` - connect or disconnect a phone for background sync
+- `GET|POST /api/fundraisers`, `GET|PUT|DELETE /api/fundraisers/:id` - fundraisers (harambee)
+- `/api/fundraisers/:id/members|pledges|contributions|expenses` and `/move-transaction` - see the OpenAPI spec
 
 Device-token endpoints (`Authorization: Device <token>`), used by the Android app:
 
@@ -130,6 +132,16 @@ The phone forwards SMS from the `MPESA` sender to `POST /api/mpesa/messages`. Th
 - **Out-of-order messages.** A message that would take the app balance below zero waits and is retried after each batch, so a backfill that arrives out of order still settles.
 - **Background sync from a phone.** `POST /api/devices` issues a per-phone token. It is shown once and stored only as a SHA-256 hash, can only submit M-Pesa messages, and stays valid until revoked. JWTs expire, so they would stop background sync; device tokens don't.
 - **Balance drift.** The balance printed in each SMS is kept, latest value only, as `reported_balance` on the account. The difference from the app balance shows when something was missed, and `/adjust` corrects it.
+
+## Fundraisers (harambee)
+
+Organizers collect into their **own** M-Pesa, Pochi, Till, Paybill or bank. The app never holds or moves money; it records it.
+
+- **Separate books.** Each fundraiser has its own ledger account (`accounts.type = 'fundraiser'`). Every contribution and expense is a normal ledger transaction tagged with `fundraiser_id`, so personal summaries, budgets, account lists and transaction lists leave it out.
+- **Roles.** The organizer (creator) manages everything. Treasurers, added by email, record pledges, contributions and expenses.
+- **Pledges and matching.** Each pledge gets a reference `CODE-N`, which contributors can type as the Paybill account number. A contribution is matched to a pledge by that reference first, then by phone number (including Safaricom's masked `0712***678` form). Organizers can match by hand. Pledges show as paid, partly paid or not yet paid.
+- **SMS fallback.** When collections land in the organizer's own M-Pesa (`held_in_account_id`), incoming SMS from pledgers' phones (`sms_capture = pledgers`), or all incoming money on a dedicated line (`all`), are recorded as contributions instead of personal income. Anything else can be chosen in the M-Pesa inbox or moved in later with `/move-transaction`. Money held this way is reported as `held_balance` on the personal account, so balance-drift checks still match the SMS.
+- **No double counting.** M-Pesa codes remain the idempotency key across personal sync, fundraisers and (later) Daraja.
 
 ## Project Structure
 

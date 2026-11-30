@@ -36,7 +36,10 @@ type NewAccount struct {
 const accountSelect = `
 	SELECT a.id, a.user_id, a.name, a.type, COALESCE(a.provider, ''), COALESCE(a.lender, ''),
 	       COALESCE(a.system_key, ''), a.account_number, ab.balance, ab.reported_balance, ab.reported_at,
-	       a.created_at, a.updated_at, a.currency
+	       a.created_at, a.updated_at, a.currency,
+	       COALESCE((SELECT SUM(fb.balance) FROM fundraisers f
+	                 JOIN account_balances fb ON fb.account_id = f.account_id
+	                 WHERE f.held_in_account_id = a.id), 0) AS held_balance
 	FROM accounts a
 	LEFT JOIN account_balances ab ON ab.account_id = a.id`
 
@@ -45,7 +48,7 @@ func scanAccount(row interface{ Scan(dest ...any) error }) (*models.Account, err
 	var balance, reported sql.NullFloat64
 	var reportedAt sql.NullTime
 	if err := row.Scan(&a.ID, &a.UserID, &a.Name, &a.Type, &a.Provider, &a.Lender, &a.SystemKey,
-		&a.AccountNumber, &balance, &reported, &reportedAt, &a.CreatedAt, &a.UpdatedAt, &a.Currency); err != nil {
+		&a.AccountNumber, &balance, &reported, &reportedAt, &a.CreatedAt, &a.UpdatedAt, &a.Currency, &a.HeldBalance); err != nil {
 		return nil, err
 	}
 	if balance.Valid {
@@ -109,7 +112,8 @@ var ErrDuplicateSystemAccount = errors.New("system account already exists")
 
 // ListAccountsByUser retrieves all accounts with their current balance.
 func (r *AccountsRepository) ListAccountsByUser(ctx context.Context, userID int) ([]models.Account, error) {
-	rows, err := r.db.Query(ctx, accountSelect+` WHERE a.user_id = $1 ORDER BY a.created_at DESC`, userID)
+	// Fundraiser accounts are managed from the fundraiser, not the personal list.
+	rows, err := r.db.Query(ctx, accountSelect+` WHERE a.user_id = $1 AND a.type <> 'fundraiser' ORDER BY a.created_at DESC`, userID)
 	if err != nil {
 		return nil, err
 	}
