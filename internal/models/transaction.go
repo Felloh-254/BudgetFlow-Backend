@@ -25,6 +25,7 @@ type Transaction struct {
 	IdempotencyKey  *string   `json:"idempotency_key,omitempty"`
 	Source          string    `json:"source"`                 // manual | sms | csv | daraja | recurring
 	ExternalRef     string    `json:"external_ref,omitempty"` // M-Pesa transaction code
+	FundraiserID    *int      `json:"fundraiser_id,omitempty"`
 	CreatedAt       time.Time `json:"created_at"`
 	UpdatedAt       time.Time `json:"updated_at"`
 }

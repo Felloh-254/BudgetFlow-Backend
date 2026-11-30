@@ -30,8 +30,13 @@ type MpesaService struct {
 	tx       *TransactionService
 	accounts *repository.AccountsRepository
 	repo     *repository.MpesaRepository
+	funds    *FundraiserService // optional: harambee SMS fallback
 	log      *slog.Logger
 }
+
+// SetFundraisers enables routing incoming M-Pesa money to the organizer's
+// active fundraisers (SMS fallback for collections on a personal number).
+func (s *MpesaService) SetFundraisers(f *FundraiserService) { s.funds = f }
 
 func NewMpesaService(tx *TransactionService, accounts *repository.AccountsRepository, repo *repository.MpesaRepository, log *slog.Logger) *MpesaService {
 	return &MpesaService{tx: tx, accounts: accounts, repo: repo, log: log.With("component", "service.mpesa")}
@@ -175,6 +180,20 @@ func (s *MpesaService) process(ctx context.Context, userID, mpesaAccountID int, 
 		_ = s.repo.DeletePendingByCode(ctx, userID, m.Code, string(m.Kind))
 		res.Status, res.TransactionID = models.IngestDuplicate, id
 		return res
+	}
+
+	// Money received from a pledger (or on a line dedicated to a fundraiser)
+	// belongs to the fundraiser, not to the organizer's personal income.
+	if override == nil && s.funds != nil && m.Kind == mpesa.KindReceived {
+		f, txID, err := s.funds.RouteIncomingSMS(ctx, userID, mpesaAccountID, m)
+		if err != nil {
+			return fail(err)
+		}
+		if f != nil {
+			_ = s.repo.DeletePendingByCode(ctx, userID, m.Code, string(m.Kind))
+			res.Status, res.TransactionID, res.Detail = models.IngestPosted, txID, "contribution to "+f.Title
+			return res
+		}
 	}
 
 	switch plan.Action {
@@ -418,7 +437,7 @@ func (s *MpesaService) drift(ctx context.Context, userID, accountID int) *float6
 	if err != nil {
 		return nil
 	}
-	d := round2(a.Balance + pending - *a.ReportedBalance)
+	d := round2(a.Balance + a.HeldBalance + pending - *a.ReportedBalance)
 	return &d
 }
 
@@ -525,6 +544,18 @@ func (s *MpesaService) Approve(ctx context.Context, userID, pendingID int, in mo
 		if err := s.tx.requireAccount(ctx, in.TransferAccountID, userID); err != nil {
 			return nil, err
 		}
+	}
+
+	if in.FundraiserID > 0 {
+		if s.funds == nil {
+			return nil, apperr.Validation("fundraisers are not available")
+		}
+		txID, err := s.funds.RecordFromMessage(ctx, userID, in.FundraiserID, &m, in.Title)
+		if err != nil {
+			return nil, err
+		}
+		_, _ = s.repo.DeletePending(ctx, userID, p.ID)
+		return &models.MpesaIngestResult{Status: models.IngestPosted, Code: m.Code, Kind: string(m.Kind), TransactionID: txID, Detail: "recorded in fundraiser"}, nil
 	}
 
 	override := &planOverride{Title: in.Title, Category: in.Category, TransferAccountID: in.TransferAccountID}
@@ -662,7 +693,7 @@ func (s *MpesaService) AdjustToReported(ctx context.Context, userID, accountID i
 		return nil, err
 	}
 
-	diff := round2(*a.ReportedBalance - (a.Balance + pendingNet))
+	diff := round2(*a.ReportedBalance - (a.Balance + a.HeldBalance + pendingNet))
 	resp := &models.MpesaIngestResponse{Results: []models.MpesaIngestResult{}}
 	if math.Abs(diff) >= 0.01 {
 		in := models.TransactionInput{

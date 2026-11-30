@@ -72,6 +72,7 @@ func run() error {
 	recurringRepo := repository.NewRecurringRepository(pool)
 	mpesaRepo := repository.NewMpesaRepository(pool)
 	deviceRepo := repository.NewDeviceRepository(pool)
+	fundRepo := repository.NewFundraiserRepository(pool)
 
 	// Services (business logic)
 	googleVerifier := auth.NewGoogleVerifier(cfg.GoogleClientID)
@@ -88,6 +89,8 @@ func run() error {
 	recurringService := service.NewRecurringService(recurringRepo, categoryRepo, transactionService, base)
 	mpesaService := service.NewMpesaService(transactionService, accountRepo, mpesaRepo, base)
 	deviceService := service.NewDeviceService(deviceRepo, accountRepo, base)
+	fundService := service.NewFundraiserService(fundRepo, transactionService, accountRepo, userRepo, mpesaRepo, base)
+	mpesaService.SetFundraisers(fundService)
 
 	// Handlers (HTTP)
 	authHandler := handler.NewAuthHandler(authService, base)
@@ -100,6 +103,7 @@ func run() error {
 	recurringHandler := handler.NewRecurringHandler(recurringService)
 	mpesaHandler := handler.NewMpesaHandler(mpesaService)
 	deviceHandler := handler.NewDeviceHandler(deviceService, mpesaService)
+	fundHandler := handler.NewFundraiserHandler(fundService)
 
 	e := echo.New()
 	e.HideBanner = true
@@ -124,6 +128,7 @@ func run() error {
 		mpesaHandler,
 		deviceHandler,
 		deviceService,
+		fundHandler,
 	)
 
 	// In-process scheduler for recurring rules. Fires every hour and

@@ -44,6 +44,7 @@ func RegisterProtectedRoutes(
 	mpesaHandler *handler.MpesaHandler,
 	deviceHandler *handler.DeviceHandler,
 	deviceAuth appmw.DeviceAuthenticator,
+	fundHandler *handler.FundraiserHandler,
 ) {
 	// ---- background sync from a connected phone (device token only) ----
 	// Registered before the JWT group so these paths never fall through to it.
@@ -116,6 +117,25 @@ func RegisterProtectedRoutes(
 	api.GET("/devices", deviceHandler.List)
 	api.POST("/devices", deviceHandler.Register)
 	api.DELETE("/devices/:id", deviceHandler.Revoke)
+
+	// ---- fundraisers (harambee) ----
+	fr := api.Group("/fundraisers")
+	fr.GET("", fundHandler.List)
+	fr.POST("", fundHandler.Create)
+	fr.GET("/:id", fundHandler.Get)
+	fr.PUT("/:id", fundHandler.Update)
+	fr.DELETE("/:id", fundHandler.Delete)
+	fr.POST("/:id/members", fundHandler.AddMember)
+	fr.DELETE("/:id/members/:userId", fundHandler.RemoveMember)
+	fr.POST("/:id/pledges", fundHandler.AddPledge)
+	fr.PUT("/:id/pledges/:pid", fundHandler.UpdatePledge)
+	fr.DELETE("/:id/pledges/:pid", fundHandler.DeletePledge)
+	fr.POST("/:id/contributions", fundHandler.AddContribution)
+	fr.DELETE("/:id/contributions/:cid", fundHandler.DeleteContribution)
+	fr.POST("/:id/contributions/:cid/match", fundHandler.Match)
+	fr.POST("/:id/expenses", fundHandler.AddExpense)
+	fr.DELETE("/:id/expenses/:eid", fundHandler.DeleteExpense)
+	fr.POST("/:id/move-transaction", fundHandler.MoveTransaction)
 }
 
 // RegisterMiddleware installs request id, logging, recovery and CORS.
