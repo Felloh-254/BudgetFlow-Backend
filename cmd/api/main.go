@@ -71,6 +71,7 @@ func run() error {
 	goalRepo := repository.NewGoalRepository(pool)
 	recurringRepo := repository.NewRecurringRepository(pool)
 	mpesaRepo := repository.NewMpesaRepository(pool)
+	mpesaImportRepo := repository.NewMpesaImportRepository(pool)
 	deviceRepo := repository.NewDeviceRepository(pool)
 	fundRepo := repository.NewFundraiserRepository(pool)
 
@@ -91,6 +92,7 @@ func run() error {
 	deviceService := service.NewDeviceService(deviceRepo, accountRepo, base)
 	fundService := service.NewFundraiserService(fundRepo, transactionService, accountRepo, userRepo, mpesaRepo, base)
 	mpesaService.SetFundraisers(fundService)
+	mpesaService.SetImports(mpesaImportRepo)
 
 	// Handlers (HTTP)
 	authHandler := handler.NewAuthHandler(authService, base)
@@ -154,6 +156,10 @@ func run() error {
 			}
 		}
 	}()
+
+	// Background worker for PDF statement imports; stops with ctx and resumes
+	// unfinished jobs on the next start.
+	go mpesaService.RunImportWorker(ctx)
 
 	// Run the server in a goroutine so we can wait for either a shutdown
 	// signal or a server failure.

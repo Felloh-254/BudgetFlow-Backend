@@ -98,3 +98,16 @@ type TransferInput struct {
 	// IdempotencyKey is set by the handler from the header, not from JSON
 	IdempotencyKey string `json:"-"`
 }
+
+// AccountMovementInput records one side of a transfer imported from an
+// individual account statement. Matching another account's statement is
+// optional; each account balance can be reconciled independently.
+type AccountMovementInput struct {
+	Title     string `json:"title"`
+	Amount    float64 `json:"amount"`
+	AccountID int `json:"account_id"`
+	Direction string `json:"direction"` // in | out
+	Date      string `json:"date"`
+	Note      string `json:"note"`
+	Source    string `json:"source,omitempty"`
+}

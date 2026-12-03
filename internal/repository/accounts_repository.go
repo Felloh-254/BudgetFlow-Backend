@@ -23,23 +23,28 @@ func NewAccountsRepository(db *pgxpool.Pool) *AccountsRepository {
 // NewAccount carries everything needed to create an account row and its
 // cached balance.
 type NewAccount struct {
-	Name           string
-	Type           string
-	Provider       string
-	Lender         string
-	SystemKey      string // set for accounts the app manages (Fuliza, M-Shwari)
-	AccountNumber  *string
-	InitialBalance float64 // negative for loans (money owed)
-	Currency       string
+	Name            string
+	Type            string
+	Provider        string
+	Institution     string
+	Lender          string
+	SystemKey       string // set for accounts the app manages (Fuliza, M-Shwari)
+	ParentAccountID *int
+	AccountNumber   *string
+	InitialBalance  float64 // negative for loans (money owed)
+	Currency        string
 }
 
 const accountSelect = `
-	SELECT a.id, a.user_id, a.name, a.type, COALESCE(a.provider, ''), COALESCE(a.lender, ''),
-	       COALESCE(a.system_key, ''), a.account_number, ab.balance, ab.reported_balance, ab.reported_at,
+	SELECT a.id, a.user_id, a.name, a.type, COALESCE(a.provider, ''), COALESCE(a.institution, ''), COALESCE(a.lender, ''),
+	       COALESCE(a.system_key, ''), a.parent_account_id, a.account_number, ab.balance, ab.reported_balance, ab.reported_at,
 	       a.created_at, a.updated_at, a.currency,
 	       COALESCE((SELECT SUM(fb.balance) FROM fundraisers f
 	                 JOIN account_balances fb ON fb.account_id = f.account_id
-	                 WHERE f.held_in_account_id = a.id), 0) AS held_balance
+	                 WHERE f.held_in_account_id = a.id), 0) AS held_balance,
+	       COALESCE((SELECT -SUM(fb.balance) FROM accounts fa
+	                 JOIN account_balances fb ON fb.account_id = fa.id
+	                 WHERE fa.parent_account_id = a.id AND fa.lender = 'fuliza'), 0) AS fuliza_outstanding
 	FROM accounts a
 	LEFT JOIN account_balances ab ON ab.account_id = a.id`
 
@@ -47,9 +52,14 @@ func scanAccount(row interface{ Scan(dest ...any) error }) (*models.Account, err
 	var a models.Account
 	var balance, reported sql.NullFloat64
 	var reportedAt sql.NullTime
-	if err := row.Scan(&a.ID, &a.UserID, &a.Name, &a.Type, &a.Provider, &a.Lender, &a.SystemKey,
-		&a.AccountNumber, &balance, &reported, &reportedAt, &a.CreatedAt, &a.UpdatedAt, &a.Currency, &a.HeldBalance); err != nil {
+	var parentID sql.NullInt64
+	if err := row.Scan(&a.ID, &a.UserID, &a.Name, &a.Type, &a.Provider, &a.Institution, &a.Lender, &a.SystemKey,
+		&parentID, &a.AccountNumber, &balance, &reported, &reportedAt, &a.CreatedAt, &a.UpdatedAt, &a.Currency, &a.HeldBalance, &a.FulizaOutstanding); err != nil {
 		return nil, err
+	}
+	if parentID.Valid {
+		v := int(parentID.Int64)
+		a.ParentAccountID = &v
 	}
 	if balance.Valid {
 		a.Balance = balance.Float64
@@ -76,16 +86,13 @@ func (r *AccountsRepository) CreateAccount(ctx context.Context, userID int, in N
 
 	var id int
 	err = tx.QueryRow(ctx,
-		`INSERT INTO accounts (user_id, name, type, provider, lender, system_key, account_number, currency)
-		 VALUES ($1, $2, $3, NULLIF($4, ''), NULLIF($5, ''), NULLIF($6, ''), $7, $8)
+		`INSERT INTO accounts (user_id, name, type, provider, institution, lender, system_key, parent_account_id, account_number, currency)
+		 VALUES ($1, $2, $3, NULLIF($4, ''), NULLIF($5, ''), NULLIF($6, ''), NULLIF($7, ''), $8, $9, $10)
 		 RETURNING id`,
-		userID, in.Name, in.Type, in.Provider, in.Lender, in.SystemKey, in.AccountNumber, in.Currency,
+		userID, in.Name, in.Type, in.Provider, in.Institution, in.Lender, in.SystemKey, in.ParentAccountID, in.AccountNumber, in.Currency,
 	).Scan(&id)
 	if err != nil {
-		if isUniqueViolation(err) {
-			return nil, ErrDuplicateSystemAccount
-		}
-		return nil, err
+		return nil, accountWriteError(err)
 	}
 
 	if _, err = tx.Exec(ctx,
@@ -110,10 +117,25 @@ func (r *AccountsRepository) CreateAccount(ctx context.Context, userID int, in N
 // the same key already exists (a concurrent request created it first).
 var ErrDuplicateSystemAccount = errors.New("system account already exists")
 
+// ErrDuplicateAccountNumber is returned when the user already has an account
+// with this number at the same institution.
+var ErrDuplicateAccountNumber = errors.New("account number already used at this institution")
+
+func accountWriteError(err error) error {
+	switch uniqueConstraint(err) {
+	case "":
+		return err
+	case "idx_accounts_user_system_key":
+		return ErrDuplicateSystemAccount
+	default: // accounts_user_institution_number_unique
+		return ErrDuplicateAccountNumber
+	}
+}
+
 // ListAccountsByUser retrieves all accounts with their current balance.
 func (r *AccountsRepository) ListAccountsByUser(ctx context.Context, userID int) ([]models.Account, error) {
 	// Fundraiser accounts are managed from the fundraiser, not the personal list.
-	rows, err := r.db.Query(ctx, accountSelect+` WHERE a.user_id = $1 AND a.type <> 'fundraiser' ORDER BY a.created_at DESC`, userID)
+	rows, err := r.db.Query(ctx, accountSelect+` WHERE a.user_id = $1 AND a.type <> 'fundraiser' AND a.parent_account_id IS NULL ORDER BY a.created_at DESC`, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -208,15 +230,15 @@ func (r *AccountsRepository) ExistsForUser(ctx context.Context, accountID, userI
 }
 
 // UpdateAccount updates account metadata. Returns nil, nil when absent.
-func (r *AccountsRepository) UpdateAccount(ctx context.Context, accountID, userID int, name string, accountType, provider, lender string, accountNumber *string, currency string) (*models.Account, error) {
+func (r *AccountsRepository) UpdateAccount(ctx context.Context, accountID, userID int, name string, accountType, provider, institution, lender string, accountNumber *string, currency string) (*models.Account, error) {
 	tag, err := r.db.Exec(ctx,
-		`UPDATE accounts SET name = $1, type = $2, provider = NULLIF($3, ''), lender = NULLIF($4, ''),
-		        account_number = $5, currency = $6, updated_at = NOW()
-		 WHERE id = $7 AND user_id = $8`,
-		name, accountType, provider, lender, accountNumber, currency, accountID, userID,
+		`UPDATE accounts SET name = $1, type = $2, provider = NULLIF($3, ''), institution = NULLIF($4, ''),
+		        lender = NULLIF($5, ''), account_number = $6, currency = $7, updated_at = NOW()
+		 WHERE id = $8 AND user_id = $9`,
+		name, accountType, provider, institution, lender, accountNumber, currency, accountID, userID,
 	)
 	if err != nil {
-		return nil, err
+		return nil, accountWriteError(err)
 	}
 	if tag.RowsAffected() == 0 {
 		return nil, nil
@@ -228,4 +250,19 @@ func (r *AccountsRepository) UpdateAccount(ctx context.Context, accountID, userI
 func (r *AccountsRepository) DeleteAccount(ctx context.Context, userID int, accountID int) error {
 	_, err := r.db.Exec(ctx, `DELETE FROM accounts WHERE id = $1 AND user_id = $2`, accountID, userID)
 	return err
+}
+
+// SetOpeningBalance sets the starting balance of an account that has no
+// ledger entries yet. It reports false (and changes nothing) once the
+// account has any transaction, so history is never rewritten.
+func (r *AccountsRepository) SetOpeningBalance(ctx context.Context, accountID int, balance float64) (bool, error) {
+	tag, err := r.db.Exec(ctx,
+		`UPDATE account_balances SET balance = $2, version = version + 1, updated_at = now()
+		 WHERE account_id = $1
+		   AND NOT EXISTS (SELECT 1 FROM ledger_entries WHERE account_id = $1)`,
+		accountID, balance)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
 }

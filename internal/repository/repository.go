@@ -26,6 +26,16 @@ func isUniqueViolation(err error) bool {
 	return false
 }
 
+// uniqueConstraint returns the violated constraint's name for a unique
+// violation, or "" for any other error.
+func uniqueConstraint(err error) string {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == pgUniqueViolation {
+		return pgErr.ConstraintName
+	}
+	return ""
+}
+
 func init() {
 	log.Println("[repo] Repository package initialized")
 }

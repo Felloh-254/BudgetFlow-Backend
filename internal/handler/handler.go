@@ -23,16 +23,23 @@ func respondError(c echo.Context, err error) error {
 	)
 
 	var vErr *apperr.ValidationError
+	var cErr *apperr.ConflictError
 	switch {
 	case errors.As(err, &vErr):
 		status = http.StatusBadRequest
 		body = echo.Map{"error": vErr.Message}
+	case errors.As(err, &cErr):
+		status = http.StatusConflict
+		body = echo.Map{"error": cErr.Message}
 	case errors.Is(err, apperr.ErrNotFound):
 		status = http.StatusNotFound
 		body = echo.Map{"error": "not found"}
 	case errors.Is(err, apperr.ErrDuplicateEmail):
 		status = http.StatusConflict
 		body = echo.Map{"error": "email already registered"}
+	case errors.Is(err, apperr.ErrImportInProgress):
+		status = http.StatusConflict
+		body = echo.Map{"error": apperr.ErrImportInProgress.Error()}
 	case errors.Is(err, apperr.ErrInsufficientFunds):
 		status = http.StatusConflict
 		body = echo.Map{"error": apperr.ErrInsufficientFunds.Error()}

@@ -1,6 +1,6 @@
-// Package mpesa parses Safaricom M-Pesa confirmation SMS into structured
-// transactions. It is pure (no I/O) so it can be unit tested with sample
-// messages and reused by SMS sync, the fundraiser SMS fallback and tests.
+// Package mpesa parses Safaricom M-Pesa confirmation SMS and statement PDF
+// rows into structured transactions. The parsing logic is independently
+// testable and shared by SMS sync, statement imports and fundraiser fallback.
 //
 // Safaricom changes wording from time to time, so every pattern is
 // deliberately tolerant of missing spaces, optional punctuation and case.
@@ -36,6 +36,7 @@ const (
 	KindToMshwari       Kind = "to_mshwari"       // M-Pesa -> M-Shwari savings
 	KindFromMshwari     Kind = "from_mshwari"     // M-Shwari savings -> M-Pesa
 	KindReversal        Kind = "reversal"         // an earlier transaction was reversed
+	KindCharge          Kind = "charge"           // statement fee row with no payment to attach to
 )
 
 var (
@@ -60,6 +61,7 @@ type Message struct {
 	Balance           *float64  `json:"balance,omitempty"`       // M-Pesa balance after the transaction
 	OtherBalance      *float64  `json:"other_balance,omitempty"` // M-Shwari balance, or Fuliza outstanding
 	ReversedCode      string    `json:"reversed_code,omitempty"` // for KindReversal
+	BankTransfer      bool      `json:"bank_transfer,omitempty"` // statement row explicitly identifies a bank-originated wallet credit
 }
 
 // eat is Kenya time. A fixed zone avoids depending on tzdata on the host.
@@ -271,7 +273,7 @@ func splitAgent(s string) (name, number string) {
 	return s, ""
 }
 
-// IdempotencyKey is the key every capture path (SMS, CSV, Daraja) uses for
+// IdempotencyKey is the key every capture path (SMS, PDF statement, Daraja) uses for
 // an M-Pesa transaction code, so it is never recorded twice.
 func IdempotencyKey(code string) string {
 	return "mpesa:" + strings.ToUpper(strings.TrimSpace(code))

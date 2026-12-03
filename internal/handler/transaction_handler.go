@@ -266,6 +266,19 @@ func (h *TransactionHandler) CreateTransfer(c echo.Context) error {
 	return c.JSON(http.StatusCreated, detail)
 }
 
+// CreateAccountMovement records one side of a statement-reported transfer.
+func (h *TransactionHandler) CreateAccountMovement(c echo.Context) error {
+	var in models.AccountMovementInput
+	if err := c.Bind(&in); err != nil {
+		return c.JSON(http.StatusBadRequest, echo.Map{"error": "invalid request body"})
+	}
+	detail, err := h.transactions.CreateAccountMovement(c.Request().Context(), currentUserID(c), in, c.Request().Header.Get("Idempotency-Key"))
+	if err != nil {
+		return respondError(c, err)
+	}
+	return c.JSON(http.StatusCreated, detail)
+}
+
 // Delete removes a transaction
 func (h *TransactionHandler) Delete(c echo.Context) error {
 	userID := currentUserID(c)

@@ -799,6 +799,43 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /api/accounts/{id}/opening-balance:
+    put:
+      summary: Set an account's opening balance
+      description: >
+        Sets the balance the account starts at before its first transaction,
+        e.g. the statement balance before the first imported row. Refused once
+        the account has any transaction, so history is never rewritten. Not
+        available for loan accounts.
+      tags: [Accounts]
+      security:
+      - BearerAuth: []
+      parameters:
+      - {name: id, in: path, required: true, schema: {type: integer}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [balance]
+              properties:
+                balance: {type: number, minimum: 0}
+      responses:
+        '200':
+          description: Updated account
+        '400':
+          description: Account already has transactions, or invalid balance
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /api/transactions/income:
     post:
       summary: Record income transaction
@@ -913,13 +950,186 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /api/transactions/account-movement:
+    post:
+      summary: Record one side of a statement transfer
+      description: Updates one account from its own statement without requiring another account's statement to be imported or linked at the same time. Transfers remain excluded from income and expense totals.
+      tags: [Transactions]
+      security:
+      - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AccountMovementInput'
+      responses:
+        '201':
+          description: Account movement recorded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TransactionDetail'
+        '400':
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /api/statements/extract:
+    post:
+      summary: Read a bank statement PDF into a table
+      description: >-
+        Reads the transaction table from a text-based statement PDF from any
+        bank and returns its header names and rows as text, like a CSV
+        export. Wrapped lines are joined to their row. Nothing is stored; the
+        client maps the columns and posts transactions.
+      tags: [Import]
+      security:
+      - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file:
+                  type: string
+                  format: binary
+                  description: Statement PDF, up to 25 MB
+                password:
+                  type: string
+                  description: PDF password, if the file has one
+      responses:
+        '200':
+          description: The statement's table
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  headers: {type: array, items: {type: string}}
+                  rows: {type: array, items: {type: array, items: {type: string}}}
+                  preamble: {type: array, items: {type: string}, description: Text above the table on page 1}
+                  pages: {type: integer}
+        '413':
+          description: File larger than 25 MB
+        '422':
+          description: Wrong or missing password (code "password"), a scanned PDF, or no transaction table found
+  /api/mpesa/statements:
+    get:
+      summary: List recent M-Pesa statement imports
+      description: The user's 10 most recent imports, newest first. An unfinished one has status queued or running.
+      tags: [M-Pesa]
+      security:
+      - BearerAuth: []
+      responses:
+        '200':
+          description: Recent imports
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  imports:
+                    type: array
+                    items: {$ref: '#/components/schemas/MpesaImportJob'}
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    post:
+      summary: Import an M-Pesa PDF statement in the background
+      description: >
+        Decrypts and parses a text-based Safaricom M-Pesa statement during the
+        request, so a wrong PIN or unreadable PDF fails immediately. The parsed
+        rows are then imported by a background worker through the same
+        idempotent ledger path as M-Pesa SMS; poll GET /api/mpesa/statements/{id}
+        for progress. The PDF and PIN are never stored, and the parsed rows are
+        deleted when the import finishes. One import per user at a time.
+      tags: [M-Pesa]
+      security:
+      - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file: {type: string, format: binary, description: PDF statement}
+                pin: {type: string, description: PDF password/PIN; optional for unencrypted PDFs}
+                account_id: {type: integer, description: M-Pesa account; optional if the user has exactly one}
+      responses:
+        '202':
+          description: Import queued
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MpesaImportJob'
+        '409':
+          description: Another import is still queued or running
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '400':
+          description: Invalid PIN, unsupported PDF, or validation error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          description: PDF exceeds 25 MB
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /api/mpesa/statements/{id}:
+    get:
+      summary: Get an M-Pesa statement import's progress
+      tags: [M-Pesa]
+      security:
+      - BearerAuth: []
+      parameters:
+      - {name: id, in: path, required: true, schema: {type: integer}}
+      responses:
+        '200':
+          description: Import status and counters
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MpesaImportJob'
+        '404':
+          description: Not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /api/mpesa/messages:
     post:
       summary: Ingest M-Pesa SMS (batch)
       description: >
         Parses up to 200 SMS bodies from the MPESA sender and records them in the
         ledger. Messages are processed oldest first. The M-Pesa transaction code is
-        the idempotency key (`mpesa:<CODE>`), so re-sending, CSV imports and Daraja
+        the idempotency key (`mpesa:<CODE>`), so re-sending, PDF statement imports and Daraja
         callbacks never create duplicates. Raw SMS text is never stored.
         Lender disbursements, Fuliza and M-Shwari become transfers against loan or
         savings accounts, which are created automatically on first use.
@@ -1457,6 +1667,27 @@ paths:
           description: The updated fundraiser detail (fundraiser with stats, members, pledges, contributions, expenses)
 components:
   schemas:
+    MpesaImportJob:
+      type: object
+      properties:
+        id: {type: integer}
+        account_id: {type: integer}
+        status: {type: string, enum: [queued, running, done, failed]}
+        total: {type: integer, description: Completed rows to import}
+        processed: {type: integer, description: Rows handled so far; progress is processed/total}
+        skipped_rows: {type: integer, description: Rows with non-completed statuses}
+        posted: {type: integer, description: Recorded, including applied reversals}
+        duplicate: {type: integer, description: Already recorded before}
+        review: {type: integer, description: Sent to the review inbox}
+        waiting: {type: integer, description: Need an earlier transaction first}
+        ignored: {type: integer}
+        failed: {type: integer, description: Could not be recorded}
+        retried: {type: integer, description: Earlier waiting items posted at the end of this import}
+        drift: {type: number, description: App balance minus the latest reported M-Pesa balance}
+        error: {type: string, description: Why the import failed}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+        finished_at: {type: string, format: date-time}
     User:
       type: object
       required:
@@ -1716,6 +1947,14 @@ components:
           - mpesa
           - airtel_money
           description: Mobile money provider; set when type is mobile_money
+        institution:
+          type: string
+          example: kcb
+          description: >-
+            Who holds the account (kcb, equity, mpesa, cash, a lender key...).
+            The same account_number may be used at two institutions, but not
+            twice at one (409). mpesa/airtel_money imply type mobile_money.
+            When name is empty it is generated from this and the number.
         account_number:
           type: string
           nullable: true
@@ -1762,6 +2001,14 @@ components:
           - mpesa
           - airtel_money
           description: Mobile money provider; set when type is mobile_money
+        institution:
+          type: string
+          example: kcb
+          description: >-
+            Who holds the account (kcb, equity, mpesa, cash, a lender key...).
+            The same account_number may be used at two institutions, but not
+            twice at one (409). mpesa/airtel_money imply type mobile_money.
+            When name is empty it is generated from this and the number.
         account_number:
           type: string
           nullable: true
@@ -1802,6 +2049,14 @@ components:
           - mpesa
           - airtel_money
           description: Mobile money provider; set when type is mobile_money
+        institution:
+          type: string
+          example: kcb
+          description: >-
+            Who holds the account (kcb, equity, mpesa, cash, a lender key...).
+            The same account_number may be used at two institutions, but not
+            twice at one (409). mpesa/airtel_money imply type mobile_money.
+            When name is empty it is generated from this and the number.
         account_number:
           type: string
           nullable: true
@@ -1917,6 +2172,31 @@ components:
           type: string
           nullable: true
           example: uuid-999
+    AccountMovementInput:
+      type: object
+      required: [amount, account_id, direction]
+      properties:
+        title:
+          type: string
+          example: Transfer to M-Pesa
+        amount:
+          type: number
+          format: float
+          exclusiveMinimum: 0
+        account_id:
+          type: integer
+          example: 2
+        direction:
+          type: string
+          enum: [in, out]
+        date:
+          type: string
+          format: date
+        note:
+          type: string
+        source:
+          type: string
+          enum: [manual, sms, csv, daraja, recurring]
     LedgerEntry:
       type: object
       required:

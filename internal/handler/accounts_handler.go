@@ -95,3 +95,22 @@ func parseIDParam(c echo.Context, name string) (int, error) {
 	}
 	return id, nil
 }
+
+// SetOpeningBalance handles PUT /api/accounts/:id/opening-balance.
+func (h *AccountHandler) SetOpeningBalance(c echo.Context) error {
+	accountID, err := parseIDParam(c, "id")
+	if err != nil || accountID <= 0 {
+		return respondClientError(c, http.StatusBadRequest, "invalid account id", err)
+	}
+	var in struct {
+		Balance *float64 `json:"balance"`
+	}
+	if err := c.Bind(&in); err != nil || in.Balance == nil {
+		return respondClientError(c, http.StatusBadRequest, "balance is required", err)
+	}
+	account, err := h.accounts.SetOpeningBalance(c.Request().Context(), currentUserID(c), accountID, *in.Balance)
+	if err != nil {
+		return respondError(c, err)
+	}
+	return c.JSON(http.StatusOK, account)
+}

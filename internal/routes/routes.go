@@ -69,6 +69,7 @@ func RegisterProtectedRoutes(
 	api.POST("/accounts", accountHandler.CreateAccount)
 	api.GET("/accounts", accountHandler.ListAccounts)
 	api.PUT("/accounts/:id", accountHandler.UpdateAccount)
+	api.PUT("/accounts/:id/opening-balance", accountHandler.SetOpeningBalance)
 	api.DELETE("/accounts/:id", accountHandler.DeleteAccount)
 
 	// ---- transactions ----
@@ -79,10 +80,17 @@ func RegisterProtectedRoutes(
 	api.POST("/transactions/income", transactionHandler.CreateIncome)
 	api.POST("/transactions/expense", transactionHandler.CreateExpense)
 	api.POST("/transactions/transfer", transactionHandler.CreateTransfer)
+	api.POST("/transactions/account-movement", transactionHandler.CreateAccountMovement)
 	api.DELETE("/transactions/:id", transactionHandler.Delete)
 
 	// ---- summary (per-month via ?month=YYYY-MM) ----
 	api.GET("/summary", summaryHandler.Get)
+
+	// PDF statements are larger than the SMS ingest payload and are handled
+	// separately so the PIN and uploaded document are never bound as JSON.
+	api.POST("/mpesa/statements", mpesaHandler.ImportStatement, middleware.BodyLimit("26M"))
+	// Any bank's statement PDF -> a plain table the client maps to transactions.
+	api.POST("/statements/extract", handler.ExtractStatementTable, middleware.BodyLimit("26M"))
 
 	// ---- goals ----
 	api.GET("/goals", goalHandler.List)
@@ -103,6 +111,8 @@ func RegisterProtectedRoutes(
 	// ---- M-Pesa SMS ingest, review inbox, rules ----
 	mp := api.Group("/mpesa", middleware.BodyLimit("512K"))
 	mp.POST("/messages", mpesaHandler.Ingest)
+	mp.GET("/statements", mpesaHandler.ListStatementImports)
+	mp.GET("/statements/:id", mpesaHandler.GetStatementImport)
 	mp.GET("/pending", mpesaHandler.ListPending)
 	mp.POST("/pending/:id/approve", mpesaHandler.Approve)
 	mp.DELETE("/pending/:id", mpesaHandler.Dismiss)
@@ -144,7 +154,7 @@ func RegisterProtectedRoutes(
 // The Android app's WebView origins (Capacitor) are always allowed, so the
 // app works without extra configuration. Only a page served from the user's
 // own device can use them.
-var appOrigins = []string{"https://localhost", "capacitor://localhost"}
+var appOrigins = []string{"https://localhost", "capacitor://localhost", "http://localhost:5173"}
 
 func RegisterMiddleware(e *echo.Echo, allowedOrigins []string) {
 	allowAll := false

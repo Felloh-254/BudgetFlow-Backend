@@ -19,18 +19,20 @@ const (
 	catShopping   = "Shopping"
 	catWithdrawal = "Cash withdrawal"
 	catAirtime    = "Airtime"
+	catFees       = "Fees"
 )
 
 // counterAccount names the other side of a transfer before it is resolved
 // to a real account id. Either ID is set (a known account), or the account
 // is identified by SystemKey/Lender and created on first use.
 type counterAccount struct {
-	ID        int
-	SystemKey string  // "loan:fuliza", "loan:tala", "mshwari"
-	Lender    string  // loan accounts
-	Name      string  // display name when created
-	Type      string  // "loan" or "bank"
-	Opening   float64 // opening balance if the account has to be created
+	ID              int
+	SystemKey       string  // "loan:fuliza", "loan:tala", "mshwari"
+	Lender          string  // loan accounts
+	ParentAccountID int     // internal liability account attached to this M-Pesa line
+	Name            string  // display name when created
+	Type            string  // "loan" or "bank"
+	Opening         float64 // opening balance if the account has to be created
 	// Reported is the balance the SMS reported for this account after the
 	// transaction (M-Shwari balance, or minus the Fuliza outstanding amount).
 	Reported *float64
@@ -49,6 +51,7 @@ type mpesaPlan struct {
 	// account into M-Pesa; false means from M-Pesa to the counter account.
 	Inflow     bool
 	Counter    *counterAccount
+	MovementDirection string // in | out when only this statement's side is recorded
 	OccurredAt time.Time
 }
 
@@ -57,6 +60,7 @@ type planOverride struct {
 	Title             string
 	Category          string
 	TransferAccountID int
+	MovementDirection string
 }
 
 // ruleKeys returns the rule lookups to try for a message, most specific first.
@@ -75,7 +79,7 @@ func ruleKeys(m *mpesa.Message) [][2]string {
 // isOutflow reports whether money leaves M-Pesa for this kind.
 func isOutflow(k mpesa.Kind) bool {
 	switch k {
-	case mpesa.KindSent, mpesa.KindPochi, mpesa.KindPaybill, mpesa.KindTill, mpesa.KindWithdrawal, mpesa.KindAirtime:
+	case mpesa.KindSent, mpesa.KindPochi, mpesa.KindPaybill, mpesa.KindTill, mpesa.KindWithdrawal, mpesa.KindAirtime, mpesa.KindCharge:
 		return true
 	}
 	return false
@@ -135,13 +139,15 @@ func planMpesa(m *mpesa.Message, mpesaAccountID int, rule *models.MpesaRule, rev
 		}
 		p.Key = mpesa.FulizaKey(m.Code)
 		transfer("Fuliza overdraft", true, &counterAccount{
-			SystemKey: "loan:fuliza", Lender: "fuliza", Name: "Fuliza", Type: "loan", Opening: opening, Reported: reported,
+			SystemKey: fmt.Sprintf("loan:fuliza:%d", mpesaAccountID), Lender: "fuliza", ParentAccountID: mpesaAccountID,
+			Name: "Fuliza", Type: "loan", Opening: opening, Reported: reported,
 		}, m.Fee)
 		return p
 
 	case mpesa.KindFulizaRepayment:
 		counter := &counterAccount{
-			SystemKey: "loan:fuliza", Lender: "fuliza", Name: "Fuliza", Type: "loan", Opening: -round2(m.Amount),
+			SystemKey: fmt.Sprintf("loan:fuliza:%d", mpesaAccountID), Lender: "fuliza", ParentAccountID: mpesaAccountID,
+			Name: "Fuliza", Type: "loan", Opening: -round2(m.Amount),
 		}
 		if m.OtherBalance != nil {
 			v := -*m.OtherBalance // fully repaid: 0 owed
@@ -180,6 +186,11 @@ func planMpesa(m *mpesa.Message, mpesaAccountID int, rule *models.MpesaRule, rev
 		applyOverrideText(&p, override)
 		return p
 	}
+	if override != nil && override.MovementDirection != "" {
+		p.Posting.Type, p.Posting.Title, p.Posting.AccountID = "transfer", firstNonEmpty(override.Title, "Bank transfer to M-Pesa"), mpesaAccountID
+		p.MovementDirection = override.MovementDirection
+		return p
+	}
 	if rule != nil && override == nil {
 		switch rule.Action {
 		case "ignore":
@@ -192,6 +203,12 @@ func planMpesa(m *mpesa.Message, mpesaAccountID int, rule *models.MpesaRule, rev
 				if rule.Title != "" {
 					p.Posting.Title = rule.Title
 				}
+				return p
+			}
+		case "account_movement":
+			if m.Kind == mpesa.KindReceived {
+				p.Posting.Type, p.Posting.Title, p.Posting.AccountID = "transfer", firstNonEmpty(rule.Title, "Bank transfer to M-Pesa"), mpesaAccountID
+				p.MovementDirection = "in"
 				return p
 			}
 		}
@@ -208,6 +225,19 @@ func planMpesa(m *mpesa.Message, mpesaAccountID int, rule *models.MpesaRule, rev
 			transfer("Repay "+lender.Name, false, counter, m.Fee)
 		}
 		applyOverrideText(&p, override)
+		return p
+	}
+
+	// A statement's bank label identifies the payment channel, not who owns
+	// the source account. Ask once before creating a transfer from the user's
+	// own bank account; the user can save that choice as a counterparty rule.
+	if m.BankTransfer && m.Kind == mpesa.KindReceived {
+		if rule != nil && rule.Action == "account_movement" {
+			p.Posting.Type, p.Posting.Title, p.Posting.AccountID = "transfer", firstNonEmpty(rule.Title, "Bank transfer to M-Pesa"), mpesaAccountID
+			p.MovementDirection = "in"
+			return p
+		}
+		p.Action, p.Reason = "review", "confirm whether this bank-originated credit came from one of your own accounts"
 		return p
 	}
 
@@ -229,7 +259,13 @@ func planMpesa(m *mpesa.Message, mpesaAccountID int, rule *models.MpesaRule, rev
 	case mpesa.KindWithdrawal:
 		expense("Cash withdrawal", catWithdrawal)
 	case mpesa.KindAirtime:
-		expense("Airtime", catAirtime)
+		title := "Airtime"
+		if strings.Contains(strings.ToLower(name), "bundle") {
+			title = name // statement rows: e.g. SAFARICOM DATA BUNDLES
+		}
+		expense(title, catAirtime)
+	case mpesa.KindCharge:
+		expense("M-Pesa charges", catFees)
 	default:
 		return mpesaPlan{Action: "review", Reason: "unsupported message type", Key: p.Key}
 	}

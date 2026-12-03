@@ -102,9 +102,11 @@ Protected endpoints require `Authorization: Bearer <token>`:
 - `POST /api/transactions/income` - record income
 - `POST /api/transactions/expense` - record an expense
 - `POST /api/transactions/transfer` - transfer money between accounts
+- `POST /api/transactions/account-movement` - record one side of a statement transfer on one account
 - `DELETE /api/transactions/:id` - delete a transaction and reverse its ledger effects
 - `GET /api/summary` - financial summary
 - `POST /api/mpesa/messages` - ingest a batch of M-Pesa SMS
+- `POST /api/mpesa/statements` - import a Safaricom M-Pesa statement PDF
 - `GET /api/mpesa/pending`, `POST /api/mpesa/pending/:id/approve`, `DELETE /api/mpesa/pending/:id` - review inbox
 - `GET|POST /api/mpesa/rules`, `DELETE /api/mpesa/rules/:id` - remembered payee rules
 - `GET|PUT /api/mpesa/settings` - review-everything switch
@@ -126,8 +128,11 @@ The `Idempotency-Key` header is optional. Clients that may retry a request shoul
 
 The phone forwards SMS from the `MPESA` sender to `POST /api/mpesa/messages`. The backend parses them (`internal/mpesa`), records them through the same ledger path as manual entries, and discards the text. Nothing from other senders is processed, and raw message text is never stored or logged.
 
-- **No duplicates.** The M-Pesa transaction code is the idempotency key (`mpesa:<CODE>`). SMS capture, inbox backfill, CSV statement import and Daraja callbacks all use it, so the same transaction is only recorded once.
-- **Mapping.** Received money and deposits become income. Sent money, Paybill, Buy Goods, Pochi la Biashara, withdrawals and airtime become expenses with the fee as `transaction_cost`. M-Shwari moves, Fuliza and known digital lenders (Tala, Branch, KCB M-Pesa, Hustler Fund and others) become transfers against savings or loan accounts. Those accounts are created on first use, and loan accounts may hold a negative balance. Reversals undo the original transaction.
+- **No duplicates.** The M-Pesa transaction code is the idempotency key (`mpesa:<CODE>`). SMS capture, inbox backfill, PDF statement imports and Daraja callbacks all use it, so the same transaction is only recorded once.
+- **PDF statement import.** Send a `multipart/form-data` request to `POST /api/mpesa/statements` with `file` (text-based PDF), optional `pin`, and optional `account_id`. The PDF and PIN are processed in memory and are not persisted. Completed rows are imported oldest first; other statement rows are reported in `skipped_rows`. Paid-in/withdrawn values drive the transaction amount, and transaction types are inferred from the Details column; a separate fee is not inferred because the statement columns do not provide one.
+- **Independent statement balances.** Each statement updates only the account selected for that import. An Equity CSV row transferring money to the user's own M-Pesa line is recorded as a transfer movement on Equity; the Safaricom statement records the M-Pesa credit separately. Their balances can be imported and reconciled independently without linking the rows. Transfers do not inflate income or expense totals.
+- **Bank-originated M-Pesa credits.** A Safaricom row labelled as a bank credit goes to review because the label cannot prove the source account is yours. You can record it as income, link it to another account, or record an unlinked transfer credit on M-Pesa. The last choice can be remembered for future rows from that counterparty, while money received from other KCB or Equity users remains income unless you choose otherwise.
+- **Mapping.** Received money and deposits become income. Sent money, Paybill, Buy Goods, Pochi la Biashara, withdrawals and airtime become expenses with the fee as `transaction_cost`. M-Shwari moves and known digital lenders (Tala, Branch, KCB M-Pesa, Hustler Fund and others) become transfers against savings or loan accounts. Fuliza debt is held as an internal liability attached to the specific M-Pesa line and shown on that account, not as a separate user account. Reversals undo the original transaction.
 - **Review inbox.** New payees can be sent for review (`review_all`), and saved rules ("always treat this Paybill account as Rent") apply automatically afterwards. Only the parsed fields of pending items are stored, and they are deleted once handled.
 - **Out-of-order messages.** A message that would take the app balance below zero waits and is retried after each batch, so a backfill that arrives out of order still settles.
 - **Background sync from a phone.** `POST /api/devices` issues a per-phone token. It is shown once and stored only as a SHA-256 hash, can only submit M-Pesa messages, and stays valid until revoked. JWTs expire, so they would stop background sync; device tokens don't.

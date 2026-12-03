@@ -2,6 +2,7 @@ package handler
 
 import (
 	"errors"
+	"io"
 	"net/http"
 	"strconv"
 
@@ -11,6 +12,8 @@ import (
 
 	"github.com/labstack/echo/v4"
 )
+
+const maxMpesaStatementSize = 25 << 20
 
 // MpesaHandler exposes SMS ingest, the review inbox, rules and settings.
 // It never logs message bodies.
@@ -41,6 +44,71 @@ func (h *MpesaHandler) Ingest(c echo.Context) error {
 		return respondError(c, err)
 	}
 	return c.JSON(http.StatusOK, resp)
+}
+
+// ImportStatement handles POST /api/mpesa/statements.
+func (h *MpesaHandler) ImportStatement(c echo.Context) error {
+	file, _, err := c.Request().FormFile("file")
+	if err != nil {
+		return c.JSON(http.StatusBadRequest, echo.Map{"error": "a PDF statement file is required"})
+	}
+	defer file.Close()
+
+	pdfData, err := io.ReadAll(io.LimitReader(file, maxMpesaStatementSize+1))
+	if err != nil {
+		return c.JSON(http.StatusBadRequest, echo.Map{"error": "could not read the uploaded statement"})
+	}
+	if len(pdfData) > maxMpesaStatementSize {
+		return c.JSON(http.StatusRequestEntityTooLarge, echo.Map{"error": "statement PDF must be 25 MB or smaller"})
+	}
+
+	pin := c.FormValue("pin")
+	if len(pin) > 128 {
+		return c.JSON(http.StatusBadRequest, echo.Map{"error": "PDF PIN must be 128 characters or fewer"})
+	}
+
+	accountID := 0
+	if rawAccountID := c.FormValue("account_id"); rawAccountID != "" {
+		accountID, err = strconv.Atoi(rawAccountID)
+		if err != nil || accountID <= 0 {
+			return c.JSON(http.StatusBadRequest, echo.Map{"error": "invalid account_id"})
+		}
+	}
+
+	job, err := h.mpesa.ImportStatement(
+		c.Request().Context(),
+		currentUserID(c),
+		accountID,
+		pdfData,
+		pin,
+	)
+	if err != nil {
+		return respondError(c, err)
+	}
+	return c.JSON(http.StatusAccepted, job)
+}
+
+// GetStatementImport handles GET /api/mpesa/statements/:id (poll for progress).
+func (h *MpesaHandler) GetStatementImport(c echo.Context) error {
+	id, err := pathID(c)
+	if err != nil {
+		return respondError(c, err)
+	}
+	job, err := h.mpesa.GetImport(c.Request().Context(), currentUserID(c), id)
+	if err != nil {
+		return respondError(c, err)
+	}
+	return c.JSON(http.StatusOK, job)
+}
+
+// ListStatementImports handles GET /api/mpesa/statements (recent imports,
+// newest first; an unfinished one is "queued" or "running").
+func (h *MpesaHandler) ListStatementImports(c echo.Context) error {
+	jobs, err := h.mpesa.ListImports(c.Request().Context(), currentUserID(c))
+	if err != nil {
+		return respondError(c, err)
+	}
+	return c.JSON(http.StatusOK, echo.Map{"imports": jobs})
 }
 
 func (h *MpesaHandler) ListPending(c echo.Context) error {
