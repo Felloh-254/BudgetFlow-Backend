@@ -14,6 +14,7 @@ var (
 	ErrValidation         = errors.New("validation failed")
 	ErrForbidden          = errors.New("forbidden")
 	ErrInsufficientFunds  = errors.New("insufficient funds")
+	ErrImportInProgress   = errors.New("an M-Pesa statement import is already in progress")
 
 	ErrInvalidAccountName     = errors.New("invalid account name")
 	ErrInvalidAccountType     = errors.New("invalid account type")
@@ -35,4 +36,21 @@ func (e *ValidationError) Unwrap() error { return ErrValidation }
 // Validation is a convenience constructor for a ValidationError.
 func Validation(msg string) error {
 	return &ValidationError{Message: msg}
+}
+
+// ErrConflict marks a request that clashes with existing data (HTTP 409).
+var ErrConflict = errors.New("conflict")
+
+// ConflictError carries a user-facing message and satisfies
+// errors.Is(err, ErrConflict).
+type ConflictError struct {
+	Message string
+}
+
+func (e *ConflictError) Error() string { return e.Message }
+func (e *ConflictError) Unwrap() error { return ErrConflict }
+
+// Conflict is a convenience constructor for a ConflictError.
+func Conflict(msg string) error {
+	return &ConflictError{Message: msg}
 }

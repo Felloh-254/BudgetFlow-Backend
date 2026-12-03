@@ -31,6 +31,8 @@ type MpesaService struct {
 	accounts *repository.AccountsRepository
 	repo     *repository.MpesaRepository
 	funds    *FundraiserService // optional: harambee SMS fallback
+	imports  *repository.MpesaImportRepository
+	wake     chan struct{} // nudges the statement import worker
 	log      *slog.Logger
 }
 
@@ -39,7 +41,11 @@ type MpesaService struct {
 func (s *MpesaService) SetFundraisers(f *FundraiserService) { s.funds = f }
 
 func NewMpesaService(tx *TransactionService, accounts *repository.AccountsRepository, repo *repository.MpesaRepository, log *slog.Logger) *MpesaService {
-	return &MpesaService{tx: tx, accounts: accounts, repo: repo, log: log.With("component", "service.mpesa")}
+	return &MpesaService{
+		tx: tx, accounts: accounts, repo: repo,
+		wake: make(chan struct{}, 1),
+		log:  log.With("component", "service.mpesa"),
+	}
 }
 
 // IsMpesaSender accepts "MPESA" and "M-PESA" in any case.
@@ -108,35 +114,7 @@ func (s *MpesaService) Ingest(ctx context.Context, userID int, req models.MpesaI
 		items = append(items, parsedItem{index: i, msg: m, sortKey: m.OccurredAt})
 	}
 
-	// A Fuliza draw shares its code with the payment it funded and carries no
-	// time of its own, so order it just before that payment.
-	byCode := map[string]time.Time{}
-	for _, it := range items {
-		if it.msg.Kind != mpesa.KindFulizaDraw {
-			if t, ok := byCode[it.msg.Code]; !ok || it.msg.OccurredAt.Before(t) {
-				byCode[it.msg.Code] = it.msg.OccurredAt
-			}
-		}
-	}
-	for i := range items {
-		if items[i].msg.Kind == mpesa.KindFulizaDraw {
-			if t, ok := byCode[items[i].msg.Code]; ok {
-				items[i].sortKey = t.Add(-time.Nanosecond)
-			}
-		}
-	}
-	sort.SliceStable(items, func(a, b int) bool { return items[a].sortKey.Before(items[b].sortKey) })
-
-	for _, it := range items {
-		res := &resp.Results[it.index]
-		*res = s.process(ctx, userID, account.ID, it.msg, settings.ReviewAll, nil)
-		res.Index = it.index
-		if it.msg.Balance != nil && it.msg.Kind != mpesa.KindFulizaDraw {
-			if err := s.accounts.SetReportedBalance(ctx, account.ID, *it.msg.Balance, it.msg.OccurredAt, it.msg.Code); err != nil {
-				s.log.WarnContext(ctx, "save reported balance failed", "error", err)
-			}
-		}
-	}
+	s.processParsedItems(ctx, userID, account.ID, settings.ReviewAll, items, resp.Results)
 
 	resp.Retried = s.retryWaiting(ctx, userID, settings.ReviewAll)
 	resp.Drift = s.drift(ctx, userID, account.ID)
@@ -145,8 +123,57 @@ func (s *MpesaService) Ingest(ctx context.Context, userID int, req models.MpesaI
 	return resp, nil
 }
 
+func (s *MpesaService) processParsedItems(
+	ctx context.Context,
+	userID, accountID int,
+	reviewAll bool,
+	items []parsedItem,
+	results []models.MpesaIngestResult,
+) {
+	orderParsedItems(items)
+	for _, item := range items {
+		result := &results[item.index]
+		*result = s.process(ctx, userID, accountID, item.msg, reviewAll, nil)
+		result.Index = item.index
+		if item.msg.Balance != nil && item.msg.Kind != mpesa.KindFulizaDraw {
+			if err := s.accounts.SetReportedBalance(ctx, accountID, *item.msg.Balance, item.msg.OccurredAt, item.msg.Code); err != nil {
+				s.log.WarnContext(ctx, "save reported balance failed", "error", err)
+			}
+		}
+	}
+}
+
+// orderParsedItems sorts messages oldest first so balances build up in the
+// order they really happened.
+func orderParsedItems(items []parsedItem) {
+	// A Fuliza draw shares its code with the payment it funded and carries no
+	// time of its own, so order it just before that payment.
+	byCode := map[string]time.Time{}
+	for _, item := range items {
+		if item.msg.Kind != mpesa.KindFulizaDraw {
+			if occurredAt, ok := byCode[item.msg.Code]; !ok || item.msg.OccurredAt.Before(occurredAt) {
+				byCode[item.msg.Code] = item.msg.OccurredAt
+			}
+		}
+	}
+	for i := range items {
+		if items[i].msg.Kind == mpesa.KindFulizaDraw {
+			if occurredAt, ok := byCode[items[i].msg.Code]; ok {
+				items[i].sortKey = occurredAt.Add(-time.Nanosecond)
+			}
+		}
+	}
+	sort.SliceStable(items, func(a, b int) bool { return items[a].sortKey.Before(items[b].sortKey) })
+}
+
 // process handles one parsed message end to end.
 func (s *MpesaService) process(ctx context.Context, userID, mpesaAccountID int, m *mpesa.Message, reviewAll bool, override *planOverride) models.MpesaIngestResult {
+	return s.processWithRules(ctx, userID, mpesaAccountID, m, reviewAll, override, nil)
+}
+
+// processWithRules is process with an optional preloaded rule set, so bulk
+// imports do not query the rules table for every row.
+func (s *MpesaService) processWithRules(ctx context.Context, userID, mpesaAccountID int, m *mpesa.Message, reviewAll bool, override *planOverride, rules map[[2]string]*models.MpesaRule) models.MpesaIngestResult {
 	res := models.MpesaIngestResult{Code: m.Code, Kind: string(m.Kind)}
 	fail := func(err error) models.MpesaIngestResult {
 		s.log.ErrorContext(ctx, "mpesa message failed", "code", m.Code, "kind", m.Kind, "error", err)
@@ -157,8 +184,11 @@ func (s *MpesaService) process(ctx context.Context, userID, mpesaAccountID int, 
 	var rule *models.MpesaRule
 	if override == nil {
 		for _, k := range ruleKeys(m) {
-			r, err := s.repo.FindRule(ctx, userID, k[0], k[1])
-			if err != nil {
+			var r *models.MpesaRule
+			var err error
+			if rules != nil {
+				r = rules[k]
+			} else if r, err = s.repo.FindRule(ctx, userID, k[0], k[1]); err != nil {
 				return fail(err)
 			}
 			if r != nil {
@@ -173,7 +203,7 @@ func (s *MpesaService) process(ctx context.Context, userID, mpesaAccountID int, 
 		return s.reverse(ctx, userID, mpesaAccountID, m, plan, res)
 	}
 
-	// Already recorded through any path (SMS, CSV, Daraja)?
+	// Already recorded through any path (SMS, PDF statement, Daraja)?
 	if id, err := s.repo.TransactionIDByKey(ctx, userID, plan.Key); err != nil {
 		return fail(err)
 	} else if id > 0 {
@@ -278,6 +308,14 @@ func (s *MpesaService) post(ctx context.Context, userID, mpesaAccountID int, pla
 		cats = []int{cat.ID}
 		lines = []ledgerLine{{AccountID: p.AccountID, Amount: -(p.Amount + p.Fee), EntryType: "credit"}}
 	case "transfer":
+		if plan.MovementDirection == "in" || plan.MovementDirection == "out" {
+			delta, entryType := p.Amount, "debit"
+			if plan.MovementDirection == "out" {
+				delta, entryType = -p.Amount, "credit"
+			}
+			lines = []ledgerLine{{AccountID: mpesaAccountID, Amount: delta, EntryType: entryType}}
+			break
+		}
 		counterID, err := s.resolveCounter(ctx, userID, plan.Counter)
 		if err != nil {
 			return 0, err
@@ -328,7 +366,7 @@ func (s *MpesaService) resolveCounter(ctx context.Context, userID int, c *counte
 	if c.ID > 0 {
 		return c.ID, nil
 	}
-	if c.Lender != "" {
+	if c.Lender != "" && c.ParentAccountID == 0 {
 		if a, err := s.accounts.FindLoanByLender(ctx, userID, c.Lender); err != nil {
 			return 0, err
 		} else if a != nil {
@@ -343,9 +381,13 @@ func (s *MpesaService) resolveCounter(ctx context.Context, userID int, c *counte
 		return a.ID, nil
 	}
 
+	institution := c.Lender
+	if c.SystemKey == "mshwari" {
+		institution = "mshwari"
+	}
 	a, err := s.accounts.CreateAccount(ctx, userID, repository.NewAccount{
-		Name: c.Name, Type: c.Type, Lender: c.Lender, SystemKey: c.SystemKey,
-		InitialBalance: c.Opening, Currency: "KES",
+		Name: c.Name, Type: c.Type, Lender: c.Lender, SystemKey: c.SystemKey, Institution: institution,
+		ParentAccountID: optionalAccountID(c.ParentAccountID), InitialBalance: c.Opening, Currency: "KES",
 	})
 	if errors.Is(err, repository.ErrDuplicateSystemAccount) {
 		a, err = s.accounts.FindBySystemKey(ctx, userID, c.SystemKey)
@@ -359,6 +401,13 @@ func (s *MpesaService) resolveCounter(ctx context.Context, userID int, c *counte
 	s.log.InfoContext(ctx, "created account from m-pesa message", "user_id", userID, "account_id", a.ID, "system_key", c.SystemKey)
 	c.ID = a.ID
 	return a.ID, nil
+}
+
+func optionalAccountID(id int) *int {
+	if id <= 0 {
+		return nil
+	}
+	return &id
 }
 
 // reverse undoes the original transaction a reversal SMS refers to.
@@ -540,6 +589,11 @@ func (s *MpesaService) Approve(ctx context.Context, userID, pendingID int, in mo
 	if err := json.Unmarshal(p.Message, &m); err != nil {
 		return nil, fmt.Errorf("decode pending message: %w", err)
 	}
+	if in.AccountMovement != "" {
+		if in.AccountMovement != "in" || !m.BankTransfer {
+			return nil, apperr.Validation("account_movement is only supported as 'in' for bank-originated M-Pesa credits")
+		}
+	}
 	if in.TransferAccountID > 0 {
 		if err := s.tx.requireAccount(ctx, in.TransferAccountID, userID); err != nil {
 			return nil, err
@@ -558,7 +612,7 @@ func (s *MpesaService) Approve(ctx context.Context, userID, pendingID int, in mo
 		return &models.MpesaIngestResult{Status: models.IngestPosted, Code: m.Code, Kind: string(m.Kind), TransactionID: txID, Detail: "recorded in fundraiser"}, nil
 	}
 
-	override := &planOverride{Title: in.Title, Category: in.Category, TransferAccountID: in.TransferAccountID}
+	override := &planOverride{Title: in.Title, Category: in.Category, TransferAccountID: in.TransferAccountID, MovementDirection: in.AccountMovement}
 	res := s.process(ctx, userID, p.AccountID, &m, false, override)
 	switch res.Status {
 	case models.IngestPosted, models.IngestDuplicate, models.IngestReversed:
@@ -580,6 +634,8 @@ func (s *MpesaService) Approve(ctx context.Context, userID, pendingID int, in mo
 			if in.TransferAccountID > 0 {
 				id := in.TransferAccountID
 				rule.Action, rule.TargetAccountID, rule.Category = "transfer", &id, ""
+			} else if in.AccountMovement == "in" {
+				rule.Action, rule.Category = "account_movement", ""
 			}
 			if _, err := s.repo.UpsertRule(ctx, userID, rule); err != nil {
 				s.log.WarnContext(ctx, "save rule failed", "error", err)
@@ -636,7 +692,7 @@ func (s *MpesaService) SaveRule(ctx context.Context, userID int, rl models.Mpesa
 		if err := s.tx.requireAccount(ctx, *rl.TargetAccountID, userID); err != nil {
 			return nil, err
 		}
-	case "review", "ignore":
+	case "review", "ignore", "account_movement":
 		rl.TargetAccountID = nil
 	default:
 		return nil, apperr.Validation("action must be categorize, transfer, review or ignore")

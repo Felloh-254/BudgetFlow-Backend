@@ -36,11 +36,10 @@ const enrichedTransactionSelect = `
 		t.fundraiser_id,
 		t.created_at, 
 		t.updated_at,
-		COALESCE(
-			MAX(CASE WHEN t.type = 'transfer' AND le.amount > 0 THEN le.amount
-			         WHEN t.type != 'transfer' THEN ABS(le.amount)
-			    END), 0
-		) - CASE WHEN t.type = 'expense' THEN t.transaction_cost ELSE 0 END as amount,
+		CASE WHEN t.type = 'transfer' THEN
+			COALESCE(MAX(CASE WHEN le.amount > 0 THEN le.amount END), MAX(ABS(le.amount))) - t.transaction_cost
+		ELSE COALESCE(MAX(ABS(le.amount)), 0) - CASE WHEN t.type = 'expense' THEN t.transaction_cost ELSE 0 END
+		END as amount,
 		COALESCE(MAX(c.name), '') as category,
 		MAX(c.id) as category_id,
 		MAX(CASE WHEN t.type != 'transfer' THEN a.id END) as account_id,

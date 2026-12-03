@@ -5,15 +5,18 @@ import (
 )
 
 type Account struct {
-	ID            int     `json:"id"`
-	UserID        int     `json:"user_id"`
-	Name          string  `json:"name"`
-	Type          string  `json:"type"`
-	Provider      string  `json:"provider,omitempty"`
-	Lender        string  `json:"lender,omitempty"`     // loan accounts: lender key, e.g. "fuliza"
-	SystemKey     string  `json:"system_key,omitempty"` // set on accounts the app created for you
-	AccountNumber *string `json:"account_number"`
-	Balance       float64 `json:"balance"` // sourced from account_balances table; negative = owed (loans)
+	ID                int     `json:"id"`
+	UserID            int     `json:"user_id"`
+	Name              string  `json:"name"`
+	Type              string  `json:"type"`
+	Provider          string  `json:"provider,omitempty"`
+	Institution       string  `json:"institution,omitempty"`        // "kcb", "equity", "mpesa", "cash"...
+	Lender            string  `json:"lender,omitempty"`             // loan accounts: lender key, e.g. "fuliza"
+	SystemKey         string  `json:"system_key,omitempty"`         // set on accounts the app created for you
+	ParentAccountID   *int    `json:"parent_account_id,omitempty"`  // internal liability attached to a wallet, such as Fuliza
+	FulizaOutstanding float64 `json:"fuliza_outstanding,omitempty"` // debt attached to this M-Pesa line
+	AccountNumber     *string `json:"account_number"`
+	Balance           float64 `json:"balance"` // sourced from account_balances table; negative = owed (loans)
 	// Latest balance the provider reported (from SMS). Compare with Balance
 	// to detect drift between the app and the real account.
 	ReportedBalance *float64   `json:"reported_balance,omitempty"`
@@ -31,7 +34,8 @@ type AccountInput struct {
 	Name          string  `json:"name"`
 	Type          string  `json:"type"`
 	Provider      string  `json:"provider,omitempty"`
-	Lender        string  `json:"lender,omitempty"` // loan accounts only
+	Institution   string  `json:"institution,omitempty"` // "kcb", "equity", "mpesa", "cash"...
+	Lender        string  `json:"lender,omitempty"`      // loan accounts only
 	AccountNumber *string `json:"account_number"`
 	// Initial balance only; used when creating an account. For loans this is
 	// the amount currently owed, entered as a positive number.

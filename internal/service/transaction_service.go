@@ -213,6 +213,39 @@ func (s *TransactionService) CreateTransfer(ctx context.Context, userID int, in 
 	}, []int{}, idempotencyKey)
 }
 
+// CreateAccountMovement records a transfer leg reported by one account's
+// statement without requiring the counterpart account or statement to be
+// imported at the same time.
+func (s *TransactionService) CreateAccountMovement(ctx context.Context, userID int, in models.AccountMovementInput, idempotencyKey string) (*models.TransactionDetail, error) {
+	if in.AccountID <= 0 {
+		return nil, apperr.Validation("account_id must be greater than 0")
+	}
+	if in.Amount <= 0 {
+		return nil, apperr.Validation("amount must be greater than 0")
+	}
+	if in.Direction != "in" && in.Direction != "out" {
+		return nil, apperr.Validation("direction must be 'in' or 'out'")
+	}
+	if err := s.requireAccount(ctx, in.AccountID, userID); err != nil {
+		return nil, err
+	}
+	if in.Date == "" {
+		in.Date = time.Now().Format("2006-01-02")
+	}
+	title := strings.TrimSpace(in.Title)
+	if title == "" {
+		title = "Account transfer"
+	}
+	delta, entryType := in.Amount, "debit"
+	if in.Direction == "out" {
+		delta, entryType = -in.Amount, "credit"
+	}
+	return s.createTransactionWithLedgerEntries(ctx, userID, models.Transaction{
+		Type: "transfer", Title: title, Amount: in.Amount, Date: in.Date,
+		Note: strings.TrimSpace(in.Note), Source: clientSource(in.Source),
+	}, []ledgerLine{{AccountID: in.AccountID, Amount: delta, EntryType: entryType}}, []int{}, idempotencyKey)
+}
+
 // requireAccount returns apperr.ErrNotFound unless the account belongs to the user.
 func (s *TransactionService) requireAccount(ctx context.Context, accountID, userID int) error {
 	exists, err := s.accounts.ExistsForUser(ctx, accountID, userID)
