@@ -1,6 +1,7 @@
 package mpesa
 
 import (
+	"math"
 	"testing"
 	"time"
 
@@ -145,6 +146,12 @@ func TestStatementKindAndCounterpartyFromSafaricomDetails(t *testing.T) {
 		{"Pay Bill Online to 247247 - Equity Paybill Acc. 0797890877", "200.00", "", KindPaybill, "Equity Paybill", "0797890877"},
 		{"Customer Withdrawal At Agent Till 12345 - JUJA AGENT", "1000.00", "", KindWithdrawal, "JUJA AGENT", ""},
 		{"Customer Transfer of Funds Charge", "7.00", "", KindCharge, "M-Pesa charges", ""},
+		{`Unit Trust Invest To 4145555 - ZIIDI MMF by M-PESA\UnitTrust`, "-20,000.00", "", KindSent, "ZIIDI MMF", ""},
+		{`Unit Trust Withdraw From 4145555 - ZIIDI MMF by MPESA\UnitTrust`, "", "1,000.00", KindReceived, "ZIIDI MMF", ""},
+		{"OD Loan Repayment to 3201003 - Fuliza II Overdraw", "-186.92", "", KindFulizaRepayment, "Fuliza", ""},
+		{"Customer Send Money to Micro SME Business with Fuliza MPesa to - 254740***713 Naom Kebwaro", "-60.00", "", KindPochi, "Naom Kebwaro", ""},
+		{"Merchant Payment Fuliza M-Pesa to 6692991 - STEPHEN MUCHERU MAINA", "-95.00", "", KindTill, "STEPHEN MUCHERU MAINA", ""},
+		{"Customer Bundle Purchase to 244441SAFARICOM POSTPAID BUNDLES by - 254797***877 felix", "-20.00", "", KindAirtime, "SAFARICOM POSTPAID BUNDLES", ""},
 		{"Bank 517819 - IM BANK LIMITED- APP to Customer", "", "3300.00", KindReceived, "IM BANK LIMITED", ""},
 		{"CYNTHIA KEMUNTO To verify the validity of this M-PESA statement dial *334#, select My account", "30.00", "", KindSent, "CYNTHIA KEMUNTO", ""},
 	}
@@ -202,5 +209,49 @@ func TestResolveStatementReversalsWithoutNamedReceipt(t *testing.T) {
 	}
 	if got[4].ReversedCode != "TKA1B2C3D4" || got[4].Counterparty != "" {
 		t.Fatalf("named reversal = %+v", got[4])
+	}
+}
+
+// Fuliza covering three payments, then a Ziidi MMF withdrawal paying it off:
+// replaying the rows must land on every balance the statement printed.
+func TestStatementFulizaCycleMatchesBalances(t *testing.T) {
+	rows := []struct{ code, at, details, in, out, bal string }{ // oldest first
+		{"UKJJR2TRLR", "2026-11-19 17:08:32", "Customer Payment to Small Business to - 254715***567 JULIA OMBIMA", "", "-50.00", "69.94"},
+		{"UKJJR2U8K0", "2026-11-19 18:25:24", "OverDraft of Credit Party", "30.06", "", "100.00"},
+		{"UKJJR2U8K0", "2026-11-19 18:25:24", "Merchant Payment Fuliza M-Pesa to 7100484 - NICCO MOVERSKCU 859S", "", "-100.00", "0.00"},
+		{"UKJJR2USLI", "2026-11-19 20:11:32", "OverDraft of Credit Party", "95.00", "", "95.00"},
+		{"UKJJR2USLI", "2026-11-19 20:11:32", "Merchant Payment Fuliza M-Pesa to 6692991 - STEPHEN MUCHERU MAINA", "", "-95.00", "0.00"},
+		{"UKJJR2V0JE", "2026-11-19 20:14:14", "OverDraft of Credit Party", "60.00", "", "60.00"},
+		{"UKJJR2V0JE", "2026-11-19 20:14:14", "Customer Send Money to Micro SME Business with Fuliza MPesa to - 254740***713 Naom Kebwaro", "", "-60.00", "0.00"},
+		{"UKJJR2VBD4", "2026-11-19 21:09:02", `Unit Trust Withdraw From 4145555 - ZIIDI MMF by MPESA\UnitTrust`, "1,000.00", "", "1,000.00"},
+		{"UKJJR2V4X0", "2026-11-19 21:09:02", "OD Loan Repayment to 3201003 - Fuliza II Overdraw", "", "-186.92", "813.08"},
+		{"UKKJR2VTT9", "2026-11-20 05:43:57", "Customer Payment to Small Business to - 254711***997 HANNAH MWANGI", "", "-50.00", "763.08"},
+		{"UKKJR2W1YR", "2026-11-20 07:39:39", `Unit Trust Withdraw From 4145555 - ZIIDI MMF by MPESA\UnitTrust`, "1,022.00", "", "1,785.08"},
+	}
+	wallet, fuliza := 119.94, 0.0
+	for _, r := range rows {
+		m, _, err := statementRecord{code: r.code, completion: r.at, details: r.details, status: "Completed", paidIn: r.in, withdrawn: r.out, balance: r.bal}.message()
+		if err != nil {
+			t.Fatalf("%s: %v", r.code, err)
+		}
+		switch m.Kind {
+		case KindReceived, KindFulizaDraw:
+			wallet += m.Amount
+			if m.Kind == KindFulizaDraw {
+				fuliza -= m.Amount
+			}
+		case KindFulizaRepayment:
+			wallet -= m.Amount
+			fuliza += m.Amount
+		default:
+			wallet -= m.Amount
+		}
+		if math.Abs(wallet-*m.Balance) > 0.005 {
+			t.Fatalf("%s (%s): wallet %.2f, statement says %.2f", r.code, m.Kind, wallet, *m.Balance)
+		}
+	}
+	// 185.06 drawn, 186.92 repaid: 1.86 of Fuliza fees the statement never lists.
+	if math.Abs(fuliza-1.86) > 0.005 {
+		t.Fatalf("fuliza overpaid by %.2f, want 1.86", fuliza)
 	}
 }

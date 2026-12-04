@@ -20,6 +20,8 @@ const (
 	catWithdrawal = "Cash withdrawal"
 	catAirtime    = "Airtime"
 	catFees       = "Fees"
+	catFuliza     = "Fuliza charges"
+	catInterest   = "Interest"
 )
 
 // counterAccount names the other side of a transfer before it is resolved
@@ -160,23 +162,18 @@ func planMpesa(m *mpesa.Message, mpesaAccountID int, rule *models.MpesaRule, rev
 
 	case mpesa.KindToMshwari, mpesa.KindFromMshwari:
 		in := m.Kind == mpesa.KindFromMshwari
-		opening := 0.0
-		if m.OtherBalance != nil {
-			if in {
-				opening = *m.OtherBalance + m.Amount
-			} else {
-				opening = math.Max(0, *m.OtherBalance-m.Amount)
-			}
-		} else if in {
-			opening = m.Amount
-		}
-		title := "To M-Shwari"
+		inv, _ := mpesa.MatchInvestment("M-Shwari")
+		counter := investmentCounter(mpesaAccountID, inv)
 		if in {
-			title = "From M-Shwari"
+			// Withdrawing more than we know was saved: the rest was there
+			// before tracking started, plus interest the SMS balance shows.
+			counter.Opening = round2(m.Amount)
+			if m.OtherBalance != nil {
+				counter.Opening = round2(*m.OtherBalance + m.Amount)
+			}
 		}
-		transfer(title, in, &counterAccount{
-			SystemKey: "mshwari", Name: "M-Shwari", Type: "bank", Opening: round2(opening), Reported: m.OtherBalance,
-		}, m.Fee)
+		counter.Reported = m.OtherBalance
+		investmentTransfer(&p, m, inv, in, counter)
 		return p
 	}
 
@@ -224,6 +221,17 @@ func planMpesa(m *mpesa.Message, mpesaAccountID int, rule *models.MpesaRule, rev
 			counter.Opening = -round2(m.Amount) // we must have owed at least this
 			transfer("Repay "+lender.Name, false, counter, m.Fee)
 		}
+		applyOverrideText(&p, override)
+		return p
+	}
+
+	if inv, ok := matchInvestment(m, name); ok {
+		in := !isOutflow(m.Kind)
+		counter := investmentCounter(mpesaAccountID, inv)
+		if in {
+			counter.Opening = round2(m.Amount) // invested before tracking started
+		}
+		investmentTransfer(&p, m, inv, in, counter)
 		applyOverrideText(&p, override)
 		return p
 	}
@@ -284,6 +292,41 @@ func planMpesa(m *mpesa.Message, mpesaAccountID int, rule *models.MpesaRule, rev
 		p.Action, p.Reason = "review", "you asked to review every M-Pesa transaction"
 	}
 	return p
+}
+
+// matchInvestment reports money moved to or from a savings/investment
+// product. Shop payments (Pochi, till) never count, even when the shop's
+// name happens to contain an investment word.
+func matchInvestment(m *mpesa.Message, name string) (mpesa.Investment, bool) {
+	switch m.Kind {
+	case mpesa.KindSent, mpesa.KindPaybill, mpesa.KindReceived:
+		return mpesa.MatchInvestment(name)
+	}
+	return mpesa.Investment{}, false
+}
+
+// investmentCounter is the investment tracked inside an M-Pesa line, the
+// same way Fuliza is: it is shown on the M-Pesa card, not as an account.
+func investmentCounter(mpesaAccountID int, inv mpesa.Investment) *counterAccount {
+	return &counterAccount{
+		SystemKey:       fmt.Sprintf("invest:%s:%d", inv.Key, mpesaAccountID),
+		ParentAccountID: mpesaAccountID,
+		Name:            inv.Name,
+		Type:            "investment",
+	}
+}
+
+// investmentTransfer records money invested (out of M-Pesa) or withdrawn
+// (back into M-Pesa). On withdrawal, anything above the tracked amount is
+// booked as interest when the transaction is posted.
+func investmentTransfer(p *mpesaPlan, m *mpesa.Message, inv mpesa.Investment, in bool, counter *counterAccount) {
+	p.Posting.Type, p.Posting.Category, p.Posting.AccountID = "transfer", "", 0
+	p.Posting.Title = "Invest in " + inv.Name
+	p.Posting.Fee = round2(m.Fee)
+	if in {
+		p.Posting.Title, p.Posting.Fee = "Withdraw from "+inv.Name, 0
+	}
+	p.Inflow, p.Counter = in, counter
 }
 
 // transferOwn turns an income/expense message into a transfer between

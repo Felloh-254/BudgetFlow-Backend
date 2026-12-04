@@ -35,6 +35,9 @@ var (
 	statementRepayRE         = regexp.MustCompile(`(?i)\brepay(?:ment)?\b`)
 	statementViaAPIRE        = regexp.MustCompile(`(?i)\s*\bvia\s+api\b.*$`)
 	statementBoughtForRE     = regexp.MustCompile(`(?i)\s+by\s*-.*$`)
+	// "Unit Trust Withdraw From 4145555 - ZIIDI MMF by MPESA\UnitTrust"
+	statementByMpesaRE       = regexp.MustCompile(`(?i)\s+by\s+m-?pesa\b.*$`)
+	statementSmallBizRE      = regexp.MustCompile(`(?i)^(?:small|micro\s+sme)\s+business\b`)
 	statementAccRE           = regexp.MustCompile(`(?i)\s*\bacc(?:ount)?\b\.?\s*(?:no\.?\s*)?(.*)$`)
 	statementLeadingNumberRE = regexp.MustCompile(`^(?:\+?\d[\d*]{3,})`)
 )
@@ -539,20 +542,22 @@ func statementKind(details string, paidIn bool) Kind {
 		return KindFromMshwari
 	case strings.Contains(text, "m-shwari") && (strings.Contains(text, "to") || strings.Contains(text, "deposit")):
 		return KindToMshwari
-	case strings.Contains(text, "pochi") || strings.Contains(text, "small business"):
+	case paidIn && !strings.Contains(text, "deposit"):
+		// Money in: "Unit Trust Withdraw From ... ZIIDI MMF" is a withdrawal
+		// from savings into M-Pesa, not cash out at an agent.
+		return KindReceived
+	case strings.Contains(text, "pochi") || strings.Contains(text, "small business") || strings.Contains(text, "micro sme business"):
 		return KindPochi
 	case strings.Contains(text, "airtime") || strings.Contains(text, "bundle"):
 		return KindAirtime
 	case strings.Contains(text, "withdraw"):
 		return KindWithdrawal
-	case strings.Contains(text, "deposit"):
+	case strings.Contains(text, "deposit") && paidIn:
 		return KindDeposit
 	case strings.Contains(text, "pay bill") || strings.Contains(text, "paybill"):
 		return KindPaybill
 	case strings.Contains(text, "buy goods") || strings.Contains(text, "merchant payment") || strings.Contains(text, "till"):
 		return KindTill
-	case paidIn:
-		return KindReceived
 	default:
 		return KindSent
 	}
@@ -588,8 +593,9 @@ func statementCounterparty(details string, kind Kind) (string, string) {
 	}
 	if loc := start.FindStringIndex(party); loc != nil {
 		party = party[loc[1]:]
-		// "Small Business to - 2547***713 NAME": skip the second "to".
-		if strings.HasPrefix(strings.ToLower(party), "small business") {
+		// "Small Business to - 2547***713 NAME", "Micro SME Business with
+		// to - 2547***713 NAME": skip the second "to".
+		if statementSmallBizRE.MatchString(party) {
 			if loc := statementPartyStartRE.FindStringIndex(party); loc != nil {
 				party = party[loc[1]:]
 			}
@@ -597,6 +603,7 @@ func statementCounterparty(details string, kind Kind) (string, string) {
 	}
 	party = statementViaAPIRE.ReplaceAllString(party, "")
 	party = statementBoughtForRE.ReplaceAllString(party, "")
+	party = statementByMpesaRE.ReplaceAllString(party, "")
 
 	account := ""
 	if kind == KindPaybill {

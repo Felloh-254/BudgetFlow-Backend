@@ -46,9 +46,9 @@ func TestPlanMpesaDefaults(t *testing.T) {
 		{name: "airtime -> expense", body: "TKG7H8I9J0 confirmed.You bought Ksh100.00 of airtime on 15/7/26 at 9:30 AM.New M-PESA balance is Ksh4,063.50. Transaction cost, Ksh0.00.",
 			typ: "expense", title: "Airtime", cat: catAirtime, amount: 100, key: "mpesa:TKG7H8I9J0"},
 		{name: "to m-shwari -> transfer out", body: "TKH8I9J0K1 Confirmed. Ksh1,000.00 transferred to M-Shwari account on 15/7/26 at 10:00 AM. M-PESA balance is Ksh3,063.50 .New M-Shwari saving account balance is Ksh11,000.00. Transaction cost Ksh.0.00",
-			typ: "transfer", title: "To M-Shwari", amount: 1000, counterKey: "mshwari", key: "mpesa:TKH8I9J0K1"},
+			typ: "transfer", title: "Invest in M-Shwari", amount: 1000, counterKey: "invest:mshwari:7", key: "mpesa:TKH8I9J0K1"},
 		{name: "from m-shwari -> transfer in", body: "TKI9J0K1L2 Confirmed. Ksh500.00 transferred from M-Shwari account on 15/7/26 at 11:00 AM. M-Shwari balance is Ksh10,500.00 .M-PESA balance is Ksh3,563.50 .Transaction cost Ksh.0.00",
-			typ: "transfer", title: "From M-Shwari", amount: 500, inflow: true, counterKey: "mshwari", key: "mpesa:TKI9J0K1L2"},
+			typ: "transfer", title: "Withdraw from M-Shwari", amount: 500, inflow: true, counterKey: "invest:mshwari:7", key: "mpesa:TKI9J0K1L2"},
 		{name: "fuliza draw -> loan transfer in with access fee", body: "TKH1I2J3K4 Confirmed. Fuliza M-Pesa amount is Ksh 513.00. Access Fee charged Ksh 5.13. Total Fuliza M-Pesa outstanding amount is Ksh 518.13 due on 13/08/26.",
 			typ: "transfer", title: "Fuliza overdraft", amount: 513, fee: 5.13, inflow: true, counterKey: "loan:fuliza:7", lender: "fuliza", key: "mpesa:TKH1I2J3K4:fuliza"},
 		{name: "fuliza repayment -> loan transfer out", body: "TKH2I3J4K5 Confirmed. Ksh 518.13 from your M-PESA has been used to fully pay your outstanding Fuliza M-PESA. Available Fuliza M-PESA limit is Ksh 2,000.00. M-PESA balance is Ksh1,481.87.",
@@ -57,6 +57,10 @@ func TestPlanMpesaDefaults(t *testing.T) {
 			typ: "transfer", title: "Loan from Tala", amount: 3000, inflow: true, counterKey: "loan:tala", lender: "tala", key: "mpesa:TKL1M2N3O4"},
 		{name: "paybill to lender -> repayment", body: "TKL2M3N4O5 Confirmed. Ksh3,300.00 sent to TALA for account 0712345678 on 1/8/26 at 9:00 AM New M-PESA balance is Ksh200.00. Transaction cost, Ksh23.00.",
 			typ: "transfer", title: "Repay Tala", amount: 3300, fee: 23, counterKey: "loan:tala", lender: "tala", key: "mpesa:TKL2M3N4O5"},
+		{name: "paybill to a money market fund -> invested, not spent", body: "TKM1N2O3P4 Confirmed. Ksh5,000.00 sent to CIC MONEY MARKET FUND for account 123456 on 2/8/26 at 9:00 AM New M-PESA balance is Ksh1,200.00. Transaction cost, Ksh13.00.",
+			typ: "transfer", title: "Invest in CIC Money Market", amount: 5000, fee: 13, counterKey: "invest:cic:7", key: "mpesa:TKM1N2O3P4"},
+		{name: "watu phone loan stays an expense", body: "TKM2N3O4P5 Confirmed. Ksh1,000.00 sent to WATU CREDIT PAYBILL for account 41725208 on 2/8/26 at 9:00 AM New M-PESA balance is Ksh200.00. Transaction cost, Ksh10.00.",
+			typ: "expense", title: "WATU CREDIT PAYBILL (41725208)", cat: catBills, amount: 1000, fee: 10, key: "mpesa:TKM2N3O4P5"},
 	}
 
 	for _, tc := range cases {
@@ -182,5 +186,31 @@ func TestIsMpesaSender(t *testing.T) {
 		if IsMpesaSender(s) != want {
 			t.Errorf("IsMpesaSender(%q) != %v", s, want)
 		}
+	}
+}
+
+func TestPlanStatementZiidiRows(t *testing.T) {
+	cases := []struct {
+		kind   mpesa.Kind
+		party  string
+		inflow bool
+		title  string
+	}{
+		{mpesa.KindSent, "ZIIDI MMF", false, "Invest in Ziidi MMF"},
+		{mpesa.KindReceived, "ZIIDI MMF", true, "Withdraw from Ziidi MMF"},
+		{mpesa.KindReceived, "XYZ Money Market Fund", true, "Withdraw from XYZ Money Market Fund"},
+	}
+	for _, c := range cases {
+		m := &mpesa.Message{Code: "UK6JR166KI", Kind: c.kind, Amount: 20000, Counterparty: c.party}
+		p := planMpesa(m, 7, nil, true, nil)
+		if p.Action != "post" || p.Posting.Type != "transfer" || p.Posting.Title != c.title || p.Inflow != c.inflow ||
+			p.Counter == nil || p.Counter.Type != "investment" || p.Counter.ParentAccountID != 7 {
+			t.Fatalf("%s %q: plan = %+v counter=%+v", c.kind, c.party, p, p.Counter)
+		}
+	}
+	// A shop whose name contains an investment word is still a purchase.
+	m := &mpesa.Message{Code: "UK6JR166KJ", Kind: mpesa.KindTill, Amount: 50, Counterparty: "MMF HARDWARE"}
+	if p := planMpesa(m, 7, nil, false, nil); p.Posting.Type != "expense" {
+		t.Fatalf("till plan = %+v", p.Posting)
 	}
 }

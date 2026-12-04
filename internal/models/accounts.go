@@ -15,8 +15,12 @@ type Account struct {
 	SystemKey         string  `json:"system_key,omitempty"`         // set on accounts the app created for you
 	ParentAccountID   *int    `json:"parent_account_id,omitempty"`  // internal liability attached to a wallet, such as Fuliza
 	FulizaOutstanding float64 `json:"fuliza_outstanding,omitempty"` // debt attached to this M-Pesa line
-	AccountNumber     *string `json:"account_number"`
-	Balance           float64 `json:"balance"` // sourced from account_balances table; negative = owed (loans)
+	InvestedBalance   float64 `json:"invested_balance,omitempty"`   // total in Ziidi, M-Shwari... from this line
+	// Balances kept inside this account (Fuliza, Ziidi, M-Shwari...), shown
+	// on its card rather than as accounts of their own.
+	Linked        []LinkedBalance `json:"linked,omitempty"`
+	AccountNumber *string         `json:"account_number"`
+	Balance       float64         `json:"balance"` // sourced from account_balances table; negative = owed (loans)
 	// Latest balance the provider reported (from SMS). Compare with Balance
 	// to detect drift between the app and the real account.
 	ReportedBalance *float64   `json:"reported_balance,omitempty"`
@@ -28,6 +32,14 @@ type Account struct {
 	CreatedAt   time.Time `json:"created_at"`
 	UpdatedAt   time.Time `json:"updated_at"`
 	Currency    string    `json:"currency"`
+}
+
+// LinkedBalance is a balance tracked inside a wallet such as an M-Pesa line.
+type LinkedBalance struct {
+	ID      int     `json:"id"`
+	Name    string  `json:"name"`
+	Kind    string  `json:"kind"`    // "loan" (Fuliza: amount owed) or "investment" (amount invested)
+	Balance float64 `json:"balance"` // loans: amount owed, as a positive number
 }
 
 type AccountInput struct {

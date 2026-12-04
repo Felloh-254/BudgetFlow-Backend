@@ -323,6 +323,23 @@ func (s *MpesaService) post(ctx context.Context, userID, mpesaAccountID int, pla
 		if counterID == mpesaAccountID {
 			return 0, apperr.Validation("a transfer needs two different accounts")
 		}
+		var extra *extraPosting
+		p, extra = s.splitTransfer(ctx, userID, mpesaAccountID, counterID, plan, p)
+		if extra != nil {
+			// Posted first: if the main posting then fails, a retry finds
+			// the same split (the counter balance is unchanged) and the
+			// extra replays by its key instead of being lost.
+			if err := s.postExtra(ctx, userID, txn, *extra); err != nil {
+				return 0, err
+			}
+		}
+		if p.Type == "income" {
+			// The whole withdrawal was interest: no principal to move.
+			return s.postExtraID(ctx, userID, txn, extraPosting{
+				Key: plan.Key, Type: "income", Title: p.Title, Category: catInterest, Amount: p.Amount, AccountID: mpesaAccountID,
+			})
+		}
+		txn.Amount, txn.TrxCost = p.Amount, p.Fee
 		from, to := mpesaAccountID, counterID
 		if plan.Inflow {
 			from, to = counterID, mpesaAccountID
@@ -353,6 +370,96 @@ func (s *MpesaService) post(ctx context.Context, userID, mpesaAccountID int, pla
 				_ = s.accounts.SetReportedBalance(ctx, counterID, *c.Reported, plan.OccurredAt, strings.TrimPrefix(p.Note, "M-Pesa "))
 			}
 		}
+	}
+	return detail.Transaction.ID, nil
+}
+
+// extraPosting is a second transaction split off an M-Pesa transfer: the
+// Fuliza fee inside a repayment, or the interest inside an investment
+// withdrawal. It shares the M-Pesa code and has its own idempotency key.
+type extraPosting struct {
+	Key, Type, Title, Category string
+	Amount                     float64
+	AccountID                  int
+}
+
+// splitTransfer separates what a transfer carries beyond moving money
+// between M-Pesa and a linked balance:
+//
+//   - Fuliza draw: the access fee is added to the debt -> "Fuliza charges".
+//   - Fuliza repayment above the tracked debt: Fuliza's access and daily
+//     fees, which statements never list -> "Fuliza charges".
+//   - Investment withdrawal above the tracked amount invested: interest
+//     earned -> income. With nothing tracked as invested, all of it is.
+func (s *MpesaService) splitTransfer(ctx context.Context, userID, mpesaAccountID, counterID int, plan mpesaPlan, p models.MpesaPosting) (models.MpesaPosting, *extraPosting) {
+	c := plan.Counter
+	if c == nil {
+		return p, nil
+	}
+	switch {
+	case c.Lender == "fuliza" && plan.Inflow && p.Fee > 0:
+		fee := p.Fee
+		p.Fee = 0
+		return p, &extraPosting{Key: plan.Key + ":fee", Type: "expense", Title: "Fuliza access fee", Category: catFuliza, Amount: fee, AccountID: counterID}
+
+	case c.Lender == "fuliza" && !plan.Inflow:
+		a, err := s.accounts.GetAccountByID(ctx, counterID, userID)
+		if err != nil || a == nil {
+			return p, nil
+		}
+		owed := round2(-a.Balance)
+		if owed <= 0 || owed >= p.Amount {
+			return p, nil // nothing tracked (can't tell), or a partial repayment
+		}
+		fee := round2(p.Amount - owed)
+		p.Amount = owed
+		return p, &extraPosting{Key: plan.Key + ":fee", Type: "expense", Title: "Fuliza charges", Category: catFuliza, Amount: fee, AccountID: mpesaAccountID}
+
+	case c.Type == "investment" && plan.Inflow:
+		a, err := s.accounts.GetAccountByID(ctx, counterID, userID)
+		if err != nil || a == nil {
+			return p, nil
+		}
+		principal := math.Max(0, round2(a.Balance))
+		if principal >= p.Amount {
+			return p, nil
+		}
+		title := "Interest from " + strings.TrimPrefix(p.Title, "Withdraw from ")
+		if principal == 0 {
+			p.Type, p.Title = "income", title
+			return p, nil
+		}
+		interest := round2(p.Amount - principal)
+		p.Amount = principal
+		return p, &extraPosting{Key: plan.Key + ":interest", Type: "income", Title: title, Category: catInterest, Amount: interest, AccountID: mpesaAccountID}
+	}
+	return p, nil
+}
+
+func (s *MpesaService) postExtra(ctx context.Context, userID int, base models.Transaction, e extraPosting) error {
+	_, err := s.postExtraID(ctx, userID, base, e)
+	return err
+}
+
+func (s *MpesaService) postExtraID(ctx context.Context, userID int, base models.Transaction, e extraPosting) (int, error) {
+	cat, err := s.tx.categories.FindOrCreate(ctx, userID, e.Category, e.Type)
+	if err != nil {
+		return 0, fmt.Errorf("category: %w", err)
+	}
+	amount, entry := e.Amount, "debit"
+	if e.Type == "expense" {
+		amount, entry = -e.Amount, "credit"
+	}
+	txn := models.Transaction{
+		Type: e.Type, Title: e.Title, Amount: e.Amount, Date: base.Date, Note: base.Note, Source: base.Source,
+	}
+	if err := s.tx.requireAccount(ctx, e.AccountID, userID); err != nil {
+		return 0, err
+	}
+	detail, err := s.tx.createTransactionWithLedgerEntries(ctx, userID, txn,
+		[]ledgerLine{{AccountID: e.AccountID, Amount: amount, EntryType: entry}}, []int{cat.ID}, e.Key)
+	if err != nil {
+		return 0, err
 	}
 	return detail.Transaction.ID, nil
 }
@@ -438,6 +545,14 @@ func (s *MpesaService) reverse(ctx context.Context, userID, mpesaAccountID int, 
 		s.log.ErrorContext(ctx, "reversal failed", "code", m.Code, "original", m.ReversedCode, "error", err)
 		res.Status, res.Detail = models.IngestUnparseable, "could not reverse "+m.ReversedCode
 		return res
+	}
+	// A Fuliza fee or investment interest split off the original goes too.
+	for _, suffix := range []string{":fee", ":interest"} {
+		if extraID, err := s.repo.TransactionIDByKey(ctx, userID, plan.Key+suffix); err == nil && extraID > 0 {
+			if err := s.tx.Delete(ctx, extraID, userID); err != nil {
+				s.log.WarnContext(ctx, "reverse split-off posting failed", "code", m.ReversedCode, "error", err)
+			}
+		}
 	}
 	_ = s.repo.DeletePendingByCode(ctx, userID, m.Code, string(m.Kind))
 	res.Status, res.TransactionID, res.Detail = models.IngestReversed, id, "reversed "+m.ReversedCode

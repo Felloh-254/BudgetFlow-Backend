@@ -149,7 +149,48 @@ func (r *AccountsRepository) ListAccountsByUser(ctx context.Context, userID int)
 		}
 		accounts = append(accounts, *a)
 	}
-	return accounts, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return accounts, r.attachLinked(ctx, userID, accounts)
+}
+
+// attachLinked adds the balances kept inside each account (Fuliza owed,
+// amounts invested in Ziidi, M-Shwari...) to its parent.
+func (r *AccountsRepository) attachLinked(ctx context.Context, userID int, accounts []models.Account) error {
+	rows, err := r.db.Query(ctx, `
+		SELECT a.id, a.parent_account_id, a.name, a.type, COALESCE(ab.balance, 0)
+		FROM accounts a
+		LEFT JOIN account_balances ab ON ab.account_id = a.id
+		WHERE a.user_id = $1 AND a.parent_account_id IS NOT NULL
+		ORDER BY a.type, a.name`, userID)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	byID := make(map[int]*models.Account, len(accounts))
+	for i := range accounts {
+		byID[accounts[i].ID] = &accounts[i]
+	}
+	for rows.Next() {
+		var l models.LinkedBalance
+		var parentID int
+		if err := rows.Scan(&l.ID, &parentID, &l.Name, &l.Kind, &l.Balance); err != nil {
+			return err
+		}
+		parent := byID[parentID]
+		if parent == nil {
+			continue
+		}
+		if l.Kind == "loan" {
+			l.Balance = -l.Balance
+		}
+		if l.Kind == "investment" {
+			parent.InvestedBalance += l.Balance
+		}
+		parent.Linked = append(parent.Linked, l)
+	}
+	return rows.Err()
 }
 
 // GetAccountByID retrieves a single account by ID. Returns nil, nil when absent.
