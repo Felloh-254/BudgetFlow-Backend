@@ -168,7 +168,7 @@ func RegisterMiddleware(e *echo.Echo, allowedOrigins []string) {
 	}
 
 	e.Use(middleware.RequestID())
-	e.Use(middleware.Logger())
+	e.Use(middleware.LoggerWithConfig(middleware.LoggerConfig{Skipper: isKeepAlive}))
 	e.Use(middleware.Recover())
 	e.Use(middleware.CORSWithConfig(middleware.CORSConfig{
 		AllowOriginFunc: func(origin string) (bool, error) {
@@ -189,10 +189,33 @@ func RegisterMiddleware(e *echo.Echo, allowedOrigins []string) {
 	}))
 }
 
+// keepAlivePaths are public, unauthenticated liveness endpoints meant for an
+// external cron/uptime pinger to keep the host from idling to sleep. They
+// deliberately never touch the database: pinging Neon every few minutes would
+// keep its compute awake and burn the free-tier compute hours.
+var keepAlivePaths = []string{"/healthz", "/ping"}
+
 func RegisterHealthCheck(e *echo.Echo) {
-	e.GET("/healthz", func(c echo.Context) error {
+	ok := func(c echo.Context) error {
 		return c.JSON(http.StatusOK, echo.Map{"status": "ok"})
-	})
+	}
+	for _, p := range keepAlivePaths {
+		e.GET(p, ok)
+		// Many uptime services (e.g. UptimeRobot) send HEAD by default.
+		e.HEAD(p, ok)
+	}
+}
+
+// isKeepAlive reports whether a request is a keep-alive ping, so the request
+// logger can skip it instead of writing a line every few minutes.
+func isKeepAlive(c echo.Context) bool {
+	path := c.Request().URL.Path
+	for _, p := range keepAlivePaths {
+		if path == p {
+			return true
+		}
+	}
+	return false
 }
 
 func RegisterSwaggerUI(e *echo.Echo, logger *slog.Logger) {
