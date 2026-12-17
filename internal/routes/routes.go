@@ -122,6 +122,7 @@ func RegisterProtectedRoutes(
 	mp.GET("/settings", mpesaHandler.GetSettings)
 	mp.PUT("/settings", mpesaHandler.PutSettings)
 	mp.POST("/accounts/:id/adjust", mpesaHandler.Adjust)
+	mp.POST("/refresh", mpesaHandler.Refresh)
 
 	// ---- connected phones ----
 	api.GET("/devices", deviceHandler.List)

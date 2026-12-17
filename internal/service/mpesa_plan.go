@@ -51,10 +51,97 @@ type mpesaPlan struct {
 	Posting models.MpesaPosting
 	// Direction for transfers: true means money flows from the counter
 	// account into M-Pesa; false means from M-Pesa to the counter account.
-	Inflow     bool
-	Counter    *counterAccount
+	Inflow            bool
+	Counter           *counterAccount
 	MovementDirection string // in | out when only this statement's side is recorded
-	OccurredAt time.Time
+	OccurredAt        time.Time
+}
+
+// leavesMpesa reports whether the plan takes money out of the M-Pesa line.
+func (p mpesaPlan) leavesMpesa() bool {
+	if p.Posting.Type == "transfer" {
+		return p.MovementDirection == "out" || (p.MovementDirection == "" && !p.Inflow)
+	}
+	return p.Posting.Type == "expense"
+}
+
+// bankWords returns the words that identify the user's own bank accounts in
+// M-Pesa counterparty names ("EQUITY BULK ACCOUNT", "KCB BANK").
+func bankWords(accounts []models.Account) []string {
+	generic := map[string]bool{"BANK": true, "ACCOUNT": true, "SAVINGS": true, "CURRENT": true, "OTHER": true, "MY": true, "THE": true}
+	names := map[string][]string{"coop": {"CO-OP", "COOP", "CO-OPERATIVE", "COOPERATIVE"}, "im": {"I&M", "IM BANK"}, "dtb": {"DTB", "DIAMOND TRUST"}, "family": {"FAMILY BANK"}}
+	var out []string
+	for _, a := range accounts {
+		if a.Type != "bank" {
+			continue
+		}
+		if known, ok := names[a.Institution]; ok {
+			out = append(out, known...)
+			continue
+		}
+		word := strings.ToUpper(a.Institution)
+		if word == "" || strings.HasPrefix(word, "OTHER") {
+			word = ""
+			for _, w := range strings.Fields(strings.ToUpper(a.Name)) {
+				if len(w) >= 3 && !generic[w] {
+					word = w
+					break
+				}
+			}
+		}
+		if word != "" {
+			out = append(out, word)
+		}
+	}
+	return out
+}
+
+// withOwnBank keeps the "was this your own money?" question only for credits
+// from a bank the user tracks here, where counting them as income would
+// double it. Anyone else's bank transfer is simply money received.
+func withOwnBank(m *mpesa.Message, banks []string) *mpesa.Message {
+	if !m.BankTransfer {
+		return m
+	}
+	name := " " + strings.ToUpper(m.Counterparty) + " "
+	for _, b := range banks {
+		if strings.Contains(name, " "+b+" ") {
+			return m
+		}
+	}
+	c := *m
+	c.BankTransfer = false
+	return &c
+}
+
+// merchantCategories gives well-known payees a more useful category than the
+// payment method does. Matched on whole words; saved rules always win.
+var merchantCategories = []struct {
+	category string
+	words    []string
+}{
+	{"Food", []string{"NAIVAS", "QUICKMART", "QUICK MART", "CARREFOUR", "CHANDARANA", "CLEANSHELF", "MAGUNAS", "EASTMATT", "SUPERMARKET", "SUPERMARKETS", "MINIMART", "GROCERY", "GROCERIES", "BUTCHERY", "BAKERY", "RESTAURANT", "CAFE", "HOTEL", "EATERY", "KFC", "JAVA", "GALITOS", "PIZZA INN", "CHICKEN INN", "GLOVO"}},
+	{"Transport", []string{"UBER", "BOLT", "LITTLE CAB", "TOTALENERGIES", "RUBIS", "SHELL", "PETROL", "SERVICE STATION", "MATATU", "MOVERS", "SHUTTLE", "KENYA RAILWAYS", "NTSA", "PARKING"}},
+	{"Bills", []string{"KPLC", "KENYA POWER", "NAIROBI WATER", "WATER", "ZUKU", "SAFARICOM HOME", "FAIBA", "DSTV", "GOTV", "STARTIMES", "MULTICHOICE", "TOKEN", "TOKENS"}},
+	{"Rent", []string{"APARTMENTS", "APARTMENT", "REALTORS", "LANDLORD", "RENT"}},
+	{"Health", []string{"PHARMACY", "CHEMIST", "HOSPITAL", "CLINIC", "MEDICAL", "DENTAL", "SHA", "SHIF", "NHIF", "GOODLIFE"}},
+	{"Education", []string{"SCHOOL", "ACADEMY", "UNIVERSITY", "COLLEGE", "HELB"}},
+	{"Entertainment", []string{"NETFLIX", "SPOTIFY", "SHOWMAX", "CINEMA"}},
+	{"Airtime", []string{"AIRTIME", "DATA BUNDLES"}},
+}
+
+func categoryFor(name, fallback string) string {
+	n := " " + strings.Join(strings.FieldsFunc(strings.ToUpper(name), func(r rune) bool {
+		return strings.ContainsRune(" .,()-/&'", r)
+	}), " ") + " "
+	for _, c := range merchantCategories {
+		for _, w := range c.words {
+			if strings.Contains(n, " "+w+" ") {
+				return c.category
+			}
+		}
+	}
+	return fallback
 }
 
 // planOverride lets a user's choice in the review inbox replace the default.
@@ -239,12 +326,8 @@ func planMpesa(m *mpesa.Message, mpesaAccountID int, rule *models.MpesaRule, rev
 	// A statement's bank label identifies the payment channel, not who owns
 	// the source account. Ask once before creating a transfer from the user's
 	// own bank account; the user can save that choice as a counterparty rule.
-	if m.BankTransfer && m.Kind == mpesa.KindReceived {
-		if rule != nil && rule.Action == "account_movement" {
-			p.Posting.Type, p.Posting.Title, p.Posting.AccountID = "transfer", firstNonEmpty(rule.Title, "Bank transfer to M-Pesa"), mpesaAccountID
-			p.MovementDirection = "in"
-			return p
-		}
+	// An answer (now, or remembered as a rule) settles it.
+	if m.BankTransfer && m.Kind == mpesa.KindReceived && override == nil && (rule == nil || rule.Action == "review") {
 		p.Action, p.Reason = "review", "confirm whether this bank-originated credit came from one of your own accounts"
 		return p
 	}
@@ -257,13 +340,13 @@ func planMpesa(m *mpesa.Message, mpesaAccountID int, rule *models.MpesaRule, rev
 	case mpesa.KindSent:
 		expense("To "+name, catSendMoney)
 	case mpesa.KindPochi, mpesa.KindTill:
-		expense(name, catShopping)
+		expense(name, categoryFor(name, catShopping))
 	case mpesa.KindPaybill:
 		title := name
 		if m.AccountRef != "" {
 			title = fmt.Sprintf("%s (%s)", name, m.AccountRef)
 		}
-		expense(title, catBills)
+		expense(title, categoryFor(name, catBills))
 	case mpesa.KindWithdrawal:
 		expense("Cash withdrawal", catWithdrawal)
 	case mpesa.KindAirtime:

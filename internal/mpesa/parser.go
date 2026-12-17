@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // Sender is the SMS sender id Safaricom uses for M-Pesa notifications.
@@ -67,17 +68,20 @@ type Message struct {
 // eat is Kenya time. A fixed zone avoids depending on tzdata on the host.
 var eat = time.FixedZone("EAT", 3*60*60)
 
-const amt = `Ksh\.?\s?([\d,]+(?:\.\d{1,2})?)`
+const amt = `(?:Kshs?|KES)\.?\s?([\d,]+(?:\.\d{1,2})?)`
 const when = `on\s*(\d{1,2}/\d{1,2}/\d{2,4})\s*at\s*(\d{1,2}:\d{2}\s*[AP]M)`
 
 var (
-	reCode    = regexp.MustCompile(`^\s*([A-Z0-9]{10})\b`)
-	reConfirm = regexp.MustCompile(`(?i)\bconfirmed\b`)
-	reWhen    = regexp.MustCompile(`(?i)` + when)
-	reBalance = regexp.MustCompile(`(?i)M-?PESA\s+balance\s+is\s*` + amt)
-	reFee     = regexp.MustCompile(`(?i)Transaction\s+cost,?\s*` + amt)
+	// The code normally opens the message, but some start with a greeting
+	// ("Congratulations! TKA1B2C3D4 confirmed. ...").
+	reCode     = regexp.MustCompile(`^\s*([A-Z0-9]{10})\b`)
+	reCodeLate = regexp.MustCompile(`\b([A-Z0-9]{10})\s*[.,:-]?\s*(?i:confirmed)\b`)
+	reConfirm  = regexp.MustCompile(`(?i)\bconfirmed\b`)
+	reWhen     = regexp.MustCompile(`(?i)` + when)
+	reBalance  = regexp.MustCompile(`(?i)M-?PESA\s+(?:account\s+)?balance\s+is:?\s*` + amt)
+	reFee      = regexp.MustCompile(`(?i)Transaction\s+cost,?\s*` + amt)
 
-	reReversal = regexp.MustCompile(`(?i)Transaction\s+([A-Z0-9]{10})\s+has\s+been\s+reversed`)
+	reReversal = regexp.MustCompile(`(?i)Transaction\s+([A-Z0-9]{10})\s+has\s+been\s+(?:successfully\s+)?reversed`)
 
 	reFulizaDraw        = regexp.MustCompile(`(?i)Fuliza\s+M-?PESA\s+amount\s+is\s*` + amt)
 	reFulizaAccessFee   = regexp.MustCompile(`(?i)Access\s+Fee\s+charged\s*` + amt)
@@ -106,15 +110,20 @@ var (
 // Parse parses one SMS body. receivedAt is the phone's receive time and is
 // used when the message itself carries no date (Fuliza notices do not).
 func Parse(body string, receivedAt time.Time) (*Message, error) {
-	text := strings.TrimSpace(reSpaces.ReplaceAllString(body, " "))
+	text := normalizeText(body)
 
 	codeMatch := reCode.FindStringSubmatch(text)
+	if codeMatch == nil {
+		codeMatch = reCodeLate.FindStringSubmatch(text)
+	}
 	if codeMatch == nil || !reConfirm.MatchString(text) {
 		return nil, ErrNotTransaction
 	}
 	m := &Message{Code: codeMatch[1]}
 
-	m.OccurredAt = receivedAt.In(eat)
+	// Messages are dated to the minute; keep undated ones on the same scale so
+	// they sort correctly among the others.
+	m.OccurredAt = receivedAt.In(eat).Truncate(time.Minute)
 	if w := reWhen.FindStringSubmatch(text); w != nil {
 		if t, ok := parseWhen(w[1], w[2]); ok {
 			m.OccurredAt = t
@@ -218,13 +227,82 @@ func Parse(body string, receivedAt time.Time) (*Message, error) {
 		m.Counterparty, m.CounterpartyPhone = splitAgent(r[2])
 
 	default:
-		return nil, ErrUnrecognized
+		if !parseGeneric(text, m) {
+			return nil, ErrUnrecognized
+		}
 	}
 
 	if m.Kind != KindReversal && m.Amount <= 0 {
 		return nil, ErrUnrecognized
 	}
 	return m, nil
+}
+
+// normalizeText collapses whitespace and removes the invisible characters
+// phones and carriers insert (no-break and narrow spaces, zero-width marks).
+// Go's \s only covers ASCII, so without this an ordinary message containing
+// one would match no pattern.
+func normalizeText(body string) string {
+	body = strings.Map(func(r rune) rune {
+		switch {
+		case unicode.IsSpace(r) || r == '\u180e':
+			return ' '
+		case unicode.Is(unicode.Cf, r): // zero-width and direction marks, BOM
+			return -1
+		}
+		return r
+	}, body)
+	return strings.TrimSpace(reSpaces.ReplaceAllString(body, " "))
+}
+
+var (
+	// Not completed money movements, or ones whose direction the wording
+	// alone does not settle (loan offers, limits).
+	reGenericSkip = regexp.MustCompile(`(?i)\b(?:loan|overdraft|failed|cancell?ed|declined|pending|request(?:ed)?|unable|insufficient)\b`)
+	reGenericIn   = regexp.MustCompile(`(?i)(?:\b(?:received|credited\s+with)\s*` + amt + `|` + amt + `\s+(?:has\s+been\s+|was\s+|is\s+)?(?:received|credited|deposited|transferred\s+from))\b`)
+	reGenericOut  = regexp.MustCompile(`(?i)(?:\b(?:sent|paid|bought|purchased|invested|withdrawn|donated)\s*` + amt + `|` + amt + `\s+(?:has\s+been\s+|was\s+|is\s+)?(?:sent|paid|withdrawn|invested|debited|deducted|donated|transferred\s+to))\b`)
+	// The other party ends at the date, the next sentence or the balance.
+	reGenericFrom = regexp.MustCompile(`(?i)\bfrom\s+(.+?)(?:\s+(?:on\s+\d|for\s+account|to\s+your|via|New\s+M-?PESA)|\.\s|\.?$)`)
+	reGenericTo   = regexp.MustCompile(`(?i)\b(?:to|in|at)\s+(.+?)(?:\s+(?:on\s+\d|for\s+account|from\s+your|via|New\s+M-?PESA)|\.\s|\.?$)`)
+	reAccountWord = regexp.MustCompile(`(?i)\s+account$`)
+)
+
+// parseGeneric reads a confirmation whose exact wording is new: Safaricom
+// rewords messages often, and "received Ksh500 from X" is money in however
+// the rest is phrased. It only accepts messages that state the resulting
+// M-PESA balance (so money did move) and whose direction is unambiguous.
+func parseGeneric(text string, m *Message) bool {
+	if m.Balance == nil || reGenericSkip.MatchString(text) {
+		return false
+	}
+	in, out := reGenericIn.FindStringSubmatch(text), reGenericOut.FindStringSubmatch(text)
+	if (in == nil) == (out == nil) {
+		return false
+	}
+	found, party := in, reGenericFrom
+	m.Kind = KindReceived
+	if out != nil {
+		found, party = out, reGenericTo
+		m.Kind = KindSent
+	}
+	m.Amount = money(firstGroup(found))
+	if p := party.FindStringSubmatch(text); p != nil && len(p[1]) <= 80 {
+		m.Counterparty, m.CounterpartyPhone = splitNumber(p[1])
+		m.Counterparty = reAccountWord.ReplaceAllString(m.Counterparty, "")
+	}
+	if m.Counterparty == "" {
+		m.Counterparty = "M-Pesa"
+	}
+	return true
+}
+
+func firstGroup(m []string) string {
+	for _, g := range m[1:] {
+		if g != "" {
+			return g
+		}
+	}
+	return ""
 }
 
 func match(re *regexp.Regexp, s string) []string { return re.FindStringSubmatch(s) }

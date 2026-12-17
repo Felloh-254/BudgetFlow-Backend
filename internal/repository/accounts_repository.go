@@ -247,8 +247,57 @@ func (r *AccountsRepository) SetReportedBalance(ctx context.Context, accountID i
 		`UPDATE account_balances
 		 SET reported_balance = $2, reported_at = $3, reported_ref = $4
 		 WHERE account_id = $1 AND (reported_at IS NULL OR reported_at <= $3)`,
-		accountID, balance, at, ref,
+		accountID, balance, at.Truncate(time.Minute), ref, // SMS times carry no seconds
 	)
+	return err
+}
+
+// BalanceAdjustmentNote marks the one-off transactions older versions posted
+// to match the M-Pesa balance.
+const BalanceAdjustmentNote = "Matches the balance in your latest M-Pesa SMS"
+
+// AnchorToReported sets an account's balance to the one the provider last
+// reported, and returns by how much it moved. The provider's figure is the
+// truth; the gap is money from before tracking began or from messages never
+// received, so it belongs in the opening balance, not in income or spending.
+//
+// Money held for fundraisers is kept out, and entries the user typed in
+// after the report still count until a newer report covers them.
+func (r *AccountsRepository) AnchorToReported(ctx context.Context, accountID int) (float64, error) {
+	var moved float64
+	err := r.db.QueryRow(ctx, `
+		WITH target AS (
+			SELECT ab.account_id, ab.balance AS old, GREATEST(0, ab.reported_balance
+				- COALESCE((SELECT SUM(fb.balance) FROM fundraisers f
+				            JOIN account_balances fb ON fb.account_id = f.account_id
+				            WHERE f.held_in_account_id = ab.account_id), 0)
+				+ COALESCE((SELECT SUM(le.amount) FROM ledger_entries le
+				            JOIN transactions_v2 t ON t.id = le.transaction_id
+				            WHERE le.account_id = ab.account_id
+				              AND t.source IN ('manual', 'recurring')
+				              AND t.note <> $2
+				              AND t.created_at > ab.reported_at), 0)) AS new
+			FROM account_balances ab
+			WHERE ab.account_id = $1 AND ab.reported_balance IS NOT NULL
+			FOR UPDATE OF ab
+		)
+		UPDATE account_balances ab
+		SET balance = target.new, version = ab.version + 1, updated_at = now()
+		FROM target
+		WHERE ab.account_id = target.account_id AND target.new <> target.old
+		RETURNING (target.new - target.old)::float8`, accountID, BalanceAdjustmentNote).Scan(&moved)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, nil // no report yet, or already in step
+	}
+	return moved, err
+}
+
+// RaiseBalance lifts a balance to at least min. Used when M-Pesa confirms a
+// payment the app thinks was unaffordable: the money was evidently there.
+func (r *AccountsRepository) RaiseBalance(ctx context.Context, accountID int, min float64) error {
+	_, err := r.db.Exec(ctx,
+		`UPDATE account_balances SET balance = $2, version = version + 1, updated_at = now()
+		 WHERE account_id = $1 AND balance < $2`, accountID, min)
 	return err
 }
 

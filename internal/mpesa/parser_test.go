@@ -134,6 +134,38 @@ func TestParse(t *testing.T) {
 	}
 }
 
+// Wordings and encodings that used to land in "not recognised".
+func TestParseTolerant(t *testing.T) {
+	cases := []struct {
+		name, body string
+		want       Message
+	}{
+		{"narrow no-break space in time", "TKA1B2C3D4 Confirmed.You have received Ksh500.00 from JOHN KAMAU 0712345678 on 14/7/26 at 10:32\u202fAM New M-PESA balance is Ksh3,250.50.",
+			Message{Code: "TKA1B2C3D4", Kind: KindReceived, Amount: 500, Counterparty: "JOHN KAMAU", CounterpartyPhone: "0712345678", OccurredAt: at(14, 10, 32), Balance: ptr(3250.50)}},
+		{"no-break space and zero-width mark", "\u200eTKA1B2C3D4 Confirmed.You have received\u00a0Ksh500.00 from JOHN KAMAU on 14/7/26 at 10:32 AM New M-PESA balance is Ksh3,250.50.",
+			Message{Code: "TKA1B2C3D4", Kind: KindReceived, Amount: 500, Counterparty: "JOHN KAMAU", OccurredAt: at(14, 10, 32), Balance: ptr(3250.50)}},
+		{"received without a date", "TKA1B2C3D4 Confirmed. You have received Ksh500.00 from ZIIDI MMF. New M-PESA balance is Ksh3,250.50.",
+			Message{Code: "TKA1B2C3D4", Kind: KindReceived, Amount: 500, Counterparty: "ZIIDI MMF", OccurredAt: receivedAt, Balance: ptr(3250.50)}},
+		{"greeting before the code", "Congratulations! TKA1B2C3D4 confirmed. You bought Ksh20.00 of airtime on 14/7/26 at 10:32 AM. New M-PESA balance is Ksh3.00.",
+			Message{Code: "TKA1B2C3D4", Kind: KindAirtime, Amount: 20, Counterparty: "Safaricom Airtime", OccurredAt: at(14, 10, 32), Balance: ptr(3)}},
+		{"reversal, longer wording", "TKA1B2C3D4 confirmed. Reversal of transaction TKB2C3D4E5 has been successfully reversed on 14/7/26 at 1:00 PM and Ksh500.00 is credited to your M-PESA account. New M-PESA account balance is Ksh3,257.50.",
+			Message{Code: "TKA1B2C3D4", Kind: KindReversal, ReversedCode: "TKB2C3D4E5", OccurredAt: at(14, 13, 0), Balance: ptr(3257.50)}},
+		{"transfer from another product", "TKA1B2C3D4 Confirmed. Ksh500.00 transferred from KCB M-PESA account on 14/7/26 at 1:00 PM. New M-PESA balance is Ksh3,257.50.",
+			Message{Code: "TKA1B2C3D4", Kind: KindReceived, Amount: 500, Counterparty: "KCB M-PESA", OccurredAt: at(14, 13, 0), Balance: ptr(3257.50)}},
+		{"new outgoing wording", "TKA1B2C3D4 Confirmed. You have invested Ksh1,000.00 in ZIIDI MMF on 14/7/26 at 1:00 PM. New M-PESA balance is Ksh257.50. Transaction cost, Ksh0.00.",
+			Message{Code: "TKA1B2C3D4", Kind: KindSent, Amount: 1000, Counterparty: "ZIIDI MMF", OccurredAt: at(14, 13, 0), Balance: ptr(257.50)}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := Parse(tc.body, receivedAt)
+			if err != nil {
+				t.Fatalf("Parse error: %v", err)
+			}
+			assertMessage(t, *got, tc.want)
+		})
+	}
+}
+
 func assertMessage(t *testing.T, got, want Message) {
 	t.Helper()
 	if got.Code != want.Code || got.Kind != want.Kind || got.Amount != want.Amount || got.Fee != want.Fee ||
@@ -176,6 +208,9 @@ func TestParseRejects(t *testing.T) {
 		{"promotion", "Get 50% off your next bundle purchase. Dial *544#", ErrNotTransaction},
 		{"balance query without code", "Your account balance was: M-PESA Account : Ksh120.00 on 14/7/26 at 9:00 AM.", ErrNotTransaction},
 		{"unknown confirmed format", "TKZ9Y8X7W6 Confirmed. Your Bonga points have been redeemed for a 1GB bundle.", ErrUnrecognized},
+		{"loan notice is not guessed at", "TKZ9Y8X7W6 Confirmed. Your loan of Ksh500.00 has been credited. New M-PESA balance is Ksh700.00.", ErrUnrecognized},
+		{"new wording without a balance", "TKZ9Y8X7W6 Confirmed. Ksh500.00 has been credited.", ErrUnrecognized},
+		{"code-like word in a promotion", "Win big! Dial *334# and get PROMOTIONS today", ErrNotTransaction},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

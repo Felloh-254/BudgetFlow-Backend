@@ -42,6 +42,9 @@ type MpesaIngestResult struct {
 	TransactionID int    `json:"transaction_id,omitempty"`
 	PendingID     int    `json:"pending_id,omitempty"`
 	Detail        string `json:"detail,omitempty"`
+	// Retryable: the message was understood but saving it failed for a
+	// temporary reason; send it again.
+	Retryable bool `json:"retryable,omitempty"`
 }
 
 // MpesaIngestResponse summarises a batch.

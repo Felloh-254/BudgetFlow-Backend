@@ -1,6 +1,7 @@
 package mpesa
 
 import (
+	"errors"
 	"math"
 	"testing"
 	"time"
@@ -179,6 +180,43 @@ func TestFoldStatementChargesIntoPayment(t *testing.T) {
 	}
 	out := foldStatementCharges(msgs, []bool{false, false, true, true})
 	if len(out) != 3 || out[0].Fee != 7 || out[1].Fee != 0 || out[2].Kind != KindCharge || out[2].Amount != 4 {
+		t.Fatalf("folded = %+v", out)
+	}
+}
+
+func TestParseStatementCSV(t *testing.T) {
+	data := "\xef\xbb\xbfM-PESA STATEMENT\nCustomer Name,TEST\n" +
+		"Receipt No.,Completion Time,Details,Transaction Status,Paid In,Withdrawn,Balance\n" +
+		"UKB2222222,2026-11-29 18:45:12,Customer Transfer of Funds Charge,Completed,,-7.00,\"1,493.00\"\n" +
+		"UKB2222222,2026-11-29 18:45:12,Customer Transfer to 0712***678 - JANE DOE,Completed,,-500.00,\"1,500.00\"\n" +
+		"UKB3333333,not a date,Customer Transfer to 0712***678 - JANE DOE,Completed,,-5.00,10.00\n" +
+		"UKB4444444,2026-11-28 10:00:00,Customer Transfer to 0712***678 - JANE DOE,Failed,,-900.00,\"2,000.00\"\n" +
+		"UKB1111111,29/11/2026 09:00:00,Funds received from 0722***111 - JOHN DOE,Completed,\"2,000.00\",,\"2,000.00\"\n"
+	got, err := ParseStatementCSV([]byte(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Messages) != 2 || got.SkippedRows != 2 {
+		t.Fatalf("messages=%+v skipped=%d", got.Messages, got.SkippedRows)
+	}
+	in, out := got.Messages[0], got.Messages[1] // oldest first
+	if in.Kind != KindReceived || in.Amount != 2000 || in.Counterparty != "JOHN DOE" {
+		t.Errorf("received = %+v", in)
+	}
+	if out.Kind != KindSent || out.Fee != 7 || *out.Balance != 1493 || out.Counterparty != "JANE DOE" {
+		t.Errorf("sent = %+v", out)
+	}
+	if _, err := ParseStatementCSV([]byte("Title,Amount\nLunch,200\n")); !errors.Is(err, ErrInvalidStatement) {
+		t.Errorf("generic CSV: err = %v", err)
+	}
+}
+
+func TestFoldedChargeKeepsFinalBalance(t *testing.T) {
+	out := foldStatementCharges([]Message{
+		{Code: "AAA", Kind: KindCharge, Amount: 7, Balance: ptr(93)},
+		{Code: "AAA", Kind: KindSent, Amount: 400, Balance: ptr(100)},
+	}, []bool{true, false})
+	if len(out) != 1 || out[0].Fee != 7 || *out[0].Balance != 93 {
 		t.Fatalf("folded = %+v", out)
 	}
 }
