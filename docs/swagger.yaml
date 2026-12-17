@@ -1281,10 +1281,20 @@ paths:
       responses:
         '200':
           description: Saved
+  /api/mpesa/refresh:
+    post:
+      summary: Record waiting M-Pesa items and match balances
+      description: Records pending items that no longer need an answer and sets each M-Pesa account to its latest reported balance. The app calls this on sign-in.
+      tags: [M-Pesa]
+      security:
+      - BearerAuth: []
+      responses:
+        '200':
+          description: Refreshed
   /api/mpesa/accounts/{id}/adjust:
     post:
       summary: Match an account to its latest SMS balance
-      description: Posts a one-off adjustment so the app balance (including inbox items) equals the latest SMS-reported balance, then retries waiting items.
+      description: Sets the account to its latest reported balance by moving the opening balance (no transaction is created), then records waiting items.
       tags: [M-Pesa]
       security:
       - BearerAuth: []

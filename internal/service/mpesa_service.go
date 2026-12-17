@@ -68,6 +68,9 @@ type parsedItem struct {
 // Ingest parses and records a batch of SMS. Messages are processed oldest
 // first so balances build up in the order they really happened.
 func (s *MpesaService) Ingest(ctx context.Context, userID int, req models.MpesaIngestRequest) (*models.MpesaIngestResponse, error) {
+	// Finish the batch even if the phone stops waiting: half a batch would be
+	// sent again, and a cancelled write looks like a failed message.
+	ctx = context.WithoutCancel(ctx)
 	if len(req.Messages) == 0 {
 		return nil, apperr.Validation("messages must not be empty")
 	}
@@ -114,9 +117,14 @@ func (s *MpesaService) Ingest(ctx context.Context, userID int, req models.MpesaI
 		items = append(items, parsedItem{index: i, msg: m, sortKey: m.OccurredAt})
 	}
 
-	s.processParsedItems(ctx, userID, account.ID, settings.ReviewAll, items, resp.Results)
+	prefs, err := s.loadPrefs(ctx, userID)
+	if err != nil {
+		return nil, fmt.Errorf("load mpesa rules: %w", err)
+	}
+	s.processParsedItems(ctx, userID, account.ID, settings.ReviewAll, items, resp.Results, prefs)
 
-	resp.Retried = s.retryWaiting(ctx, userID, settings.ReviewAll)
+	resp.Retried = s.settleInbox(ctx, userID, settings.ReviewAll)
+	s.anchor(ctx, account.ID)
 	resp.Drift = s.drift(ctx, userID, account.ID)
 
 	s.log.InfoContext(ctx, "mpesa batch ingested", "user_id", userID, "messages", len(req.Messages), "parsed", len(items), "retried", resp.Retried)
@@ -129,11 +137,12 @@ func (s *MpesaService) processParsedItems(
 	reviewAll bool,
 	items []parsedItem,
 	results []models.MpesaIngestResult,
+	prefs *ingestPrefs,
 ) {
 	orderParsedItems(items)
 	for _, item := range items {
 		result := &results[item.index]
-		*result = s.process(ctx, userID, accountID, item.msg, reviewAll, nil)
+		*result = s.processWithRules(ctx, userID, accountID, item.msg, reviewAll, nil, prefs)
 		result.Index = item.index
 		if item.msg.Balance != nil && item.msg.Kind != mpesa.KindFulizaDraw {
 			if err := s.accounts.SetReportedBalance(ctx, accountID, *item.msg.Balance, item.msg.OccurredAt, item.msg.Code); err != nil {
@@ -168,36 +177,53 @@ func orderParsedItems(items []parsedItem) {
 
 // process handles one parsed message end to end.
 func (s *MpesaService) process(ctx context.Context, userID, mpesaAccountID int, m *mpesa.Message, reviewAll bool, override *planOverride) models.MpesaIngestResult {
-	return s.processWithRules(ctx, userID, mpesaAccountID, m, reviewAll, override, nil)
+	prefs, err := s.loadPrefs(ctx, userID)
+	if err != nil {
+		return s.saveFailed(ctx, m, err)
+	}
+	return s.processWithRules(ctx, userID, mpesaAccountID, m, reviewAll, override, prefs)
 }
 
-// processWithRules is process with an optional preloaded rule set, so bulk
-// imports do not query the rules table for every row.
-func (s *MpesaService) processWithRules(ctx context.Context, userID, mpesaAccountID int, m *mpesa.Message, reviewAll bool, override *planOverride, rules map[[2]string]*models.MpesaRule) models.MpesaIngestResult {
-	res := models.MpesaIngestResult{Code: m.Code, Kind: string(m.Kind)}
-	fail := func(err error) models.MpesaIngestResult {
-		s.log.ErrorContext(ctx, "mpesa message failed", "code", m.Code, "kind", m.Kind, "error", err)
-		res.Status, res.Detail = models.IngestUnparseable, "could not record this message; it will be retried"
-		return res
+const processAttempts = 3
+
+// processWithRules records one message, retrying failures that are not about
+// the message itself (a dropped database connection, a concurrent update).
+func (s *MpesaService) processWithRules(ctx context.Context, userID, mpesaAccountID int, m *mpesa.Message, reviewAll bool, override *planOverride, prefs *ingestPrefs) models.MpesaIngestResult {
+	for attempt := 1; ; attempt++ {
+		res := s.processOnce(ctx, userID, mpesaAccountID, m, reviewAll, override, prefs)
+		if !res.Retryable || attempt == processAttempts || ctx.Err() != nil {
+			return res
+		}
+		time.Sleep(time.Duration(attempt) * 150 * time.Millisecond)
 	}
+}
+
+// saveFailed reports a message that was understood but could not be saved.
+// Status stays "unparseable" because installed app versions only keep a
+// message on the phone for that status; Retryable tells newer ones to send it
+// again instead of showing it as not recognised.
+func (s *MpesaService) saveFailed(ctx context.Context, m *mpesa.Message, err error) models.MpesaIngestResult {
+	s.log.ErrorContext(ctx, "mpesa message failed", "code", m.Code, "kind", m.Kind, "error", err)
+	return models.MpesaIngestResult{
+		Code: m.Code, Kind: string(m.Kind), Status: models.IngestUnparseable, Retryable: true,
+		Detail: "could not save this message right now; it will be sent again",
+	}
+}
+
+func (s *MpesaService) processOnce(ctx context.Context, userID, mpesaAccountID int, m *mpesa.Message, reviewAll bool, override *planOverride, prefs *ingestPrefs) models.MpesaIngestResult {
+	res := models.MpesaIngestResult{Code: m.Code, Kind: string(m.Kind)}
+	fail := func(err error) models.MpesaIngestResult { return s.saveFailed(ctx, m, err) }
 
 	var rule *models.MpesaRule
 	if override == nil {
 		for _, k := range ruleKeys(m) {
-			var r *models.MpesaRule
-			var err error
-			if rules != nil {
-				r = rules[k]
-			} else if r, err = s.repo.FindRule(ctx, userID, k[0], k[1]); err != nil {
-				return fail(err)
-			}
-			if r != nil {
+			if r := prefs.rules[k]; r != nil {
 				rule = r
 				break
 			}
 		}
 	}
-	plan := planMpesa(m, mpesaAccountID, rule, reviewAll, override)
+	plan := planMpesa(withOwnBank(m, prefs.banks), mpesaAccountID, rule, reviewAll, override)
 
 	if plan.Action == "reverse" {
 		return s.reverse(ctx, userID, mpesaAccountID, m, plan, res)
@@ -240,6 +266,15 @@ func (s *MpesaService) processWithRules(ctx context.Context, userID, mpesaAccoun
 	}
 
 	txID, err := s.post(ctx, userID, mpesaAccountID, plan)
+	if errors.Is(err, apperr.ErrInsufficientFunds) && plan.leavesMpesa() {
+		// M-Pesa confirmed the payment, so the money was there; the app just
+		// has not seen where it came from. Record it, and let the reported
+		// balance settle the total.
+		if err := s.accounts.RaiseBalance(ctx, mpesaAccountID, round2(plan.Posting.Amount+plan.Posting.Fee)); err != nil {
+			return fail(err)
+		}
+		txID, err = s.post(ctx, userID, mpesaAccountID, plan)
+	}
 	if errors.Is(err, apperr.ErrInsufficientFunds) {
 		id, perr := s.repo.SavePending(ctx, userID, mpesaAccountID, m.Code, string(m.Kind), "waiting",
 			"not enough balance in the app yet; an earlier message is probably missing", m, m.OccurredAt)
@@ -521,8 +556,7 @@ func optionalAccountID(id int) *int {
 func (s *MpesaService) reverse(ctx context.Context, userID, mpesaAccountID int, m *mpesa.Message, plan mpesaPlan, res models.MpesaIngestResult) models.MpesaIngestResult {
 	id, err := s.repo.TransactionIDByKey(ctx, userID, plan.Key)
 	if err != nil {
-		res.Status, res.Detail = models.IngestUnparseable, "could not look up the original transaction"
-		return res
+		return s.saveFailed(ctx, m, err)
 	}
 	if id == 0 {
 		// Not recorded (yet). Drop any pending copy so it is never posted.
@@ -533,7 +567,16 @@ func (s *MpesaService) reverse(ctx context.Context, userID, mpesaAccountID int, 
 		res.Status, res.Detail = models.IngestIgnored, "original transaction "+m.ReversedCode+" was not recorded"
 		return res
 	}
-	if err := s.tx.Delete(ctx, id, userID); err != nil {
+	err = s.tx.Delete(ctx, id, userID)
+	if errors.Is(err, apperr.ErrInsufficientFunds) {
+		// Money received and since spent was taken back.
+		if d, derr := s.tx.GetByID(ctx, id, userID); derr == nil {
+			if rerr := s.accounts.RaiseBalance(ctx, mpesaAccountID, d.Transaction.Amount); rerr == nil {
+				err = s.tx.Delete(ctx, id, userID)
+			}
+		}
+	}
+	if err != nil {
 		if errors.Is(err, apperr.ErrInsufficientFunds) {
 			pid, perr := s.repo.SavePending(ctx, userID, mpesaAccountID, m.Code, string(m.Kind), "waiting",
 				"reversing "+m.ReversedCode+" needs more balance than the app shows", m, m.OccurredAt)
@@ -542,9 +585,7 @@ func (s *MpesaService) reverse(ctx context.Context, userID, mpesaAccountID int, 
 				return res
 			}
 		}
-		s.log.ErrorContext(ctx, "reversal failed", "code", m.Code, "original", m.ReversedCode, "error", err)
-		res.Status, res.Detail = models.IngestUnparseable, "could not reverse "+m.ReversedCode
-		return res
+		return s.saveFailed(ctx, m, fmt.Errorf("reverse %s: %w", m.ReversedCode, err))
 	}
 	// A Fuliza fee or investment interest split off the original goes too.
 	for _, suffix := range []string{":fee", ":interest"} {
@@ -559,24 +600,33 @@ func (s *MpesaService) reverse(ctx context.Context, userID, mpesaAccountID int, 
 	return res
 }
 
-// retryWaiting re-attempts items that were waiting for an earlier message.
-// It loops while progress is made, since one posting can unblock another.
-func (s *MpesaService) retryWaiting(ctx context.Context, userID int, reviewAll bool) int {
+// settleInbox re-attempts inbox items and returns how many were recorded.
+// Items leave by themselves once an earlier message arrives, a rule is saved,
+// "ask me first" is turned off, or the app learns to handle them. It loops
+// while progress is made, since one posting can unblock another.
+func (s *MpesaService) settleInbox(ctx context.Context, userID int, reviewAll bool) int {
 	posted := 0
+	var prefs *ingestPrefs
 	for pass := 0; pass < 5; pass++ {
-		waiting, err := s.repo.ListPending(ctx, userID, "waiting")
-		if err != nil || len(waiting) == 0 {
+		items, err := s.repo.ListPending(ctx, userID, "")
+		if err != nil || len(items) == 0 {
 			return posted
 		}
+		if prefs == nil {
+			if prefs, err = s.loadPrefs(ctx, userID); err != nil {
+				s.log.WarnContext(ctx, "settle inbox: load rules failed", "error", err)
+				return posted
+			}
+		}
 		progress := false
-		for _, p := range waiting {
+		for _, p := range items {
 			var m mpesa.Message
 			if err := json.Unmarshal(p.Message, &m); err != nil {
 				continue
 			}
-			res := s.process(ctx, userID, p.AccountID, &m, reviewAll, nil)
+			res := s.processWithRules(ctx, userID, p.AccountID, &m, reviewAll, nil, prefs)
 			switch res.Status {
-			case models.IngestPosted, models.IngestReversed, models.IngestDuplicate:
+			case models.IngestPosted, models.IngestReversed, models.IngestDuplicate, models.IngestIgnored:
 				_, _ = s.repo.DeletePending(ctx, userID, p.ID)
 				posted++
 				progress = true
@@ -589,41 +639,33 @@ func (s *MpesaService) retryWaiting(ctx context.Context, userID int, reviewAll b
 	return posted
 }
 
-// drift returns (app balance + effect of items still in the inbox) minus
-// the latest SMS-reported balance. Inbox items are included because the SMS
-// balance already reflects them; once they are saved the app catches up.
+// ingestPrefs is what every message in a batch is judged against, loaded once
+// instead of once per message.
+type ingestPrefs struct {
+	rules map[[2]string]*models.MpesaRule
+	banks []string // words naming the banks the user has accounts with here
+}
+
+func (s *MpesaService) loadPrefs(ctx context.Context, userID int) (*ingestPrefs, error) {
+	rules, err := s.loadRules(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	accounts, err := s.accounts.ListAccountsByUser(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	return &ingestPrefs{rules: rules, banks: bankWords(accounts)}, nil
+}
+
+// drift returns the app balance minus the latest M-Pesa balance.
 func (s *MpesaService) drift(ctx context.Context, userID, accountID int) *float64 {
 	a, err := s.accounts.GetAccountByID(ctx, accountID, userID)
 	if err != nil || a == nil || a.ReportedBalance == nil {
 		return nil
 	}
-	pending, err := s.pendingNet(ctx, userID, accountID)
-	if err != nil {
-		return nil
-	}
-	d := round2(a.Balance + a.HeldBalance + pending - *a.ReportedBalance)
+	d := round2(a.Balance + a.HeldBalance - *a.ReportedBalance)
 	return &d
-}
-
-// pendingNet sums how inbox items (review or waiting) will move the M-Pesa
-// account once saved. The effect depends only on the message, not on the
-// category or transfer target the user picks.
-func (s *MpesaService) pendingNet(ctx context.Context, userID, accountID int) (float64, error) {
-	items, err := s.repo.ListPending(ctx, userID, "")
-	if err != nil {
-		return 0, err
-	}
-	net := 0.0
-	for _, p := range items {
-		if p.AccountID != accountID {
-			continue
-		}
-		var m mpesa.Message
-		if json.Unmarshal(p.Message, &m) == nil {
-			net += mpesaEffect(&m)
-		}
-	}
-	return round2(net), nil
 }
 
 func (s *MpesaService) resolveMpesaAccount(ctx context.Context, userID, accountID int) (*models.Account, error) {
@@ -662,6 +704,13 @@ func (s *MpesaService) ListPending(ctx context.Context, userID int) ([]models.Mp
 	if err != nil {
 		return nil, err
 	}
+	if len(items) == 0 {
+		return items, nil
+	}
+	prefs, err := s.loadPrefs(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
 	for i := range items {
 		var m mpesa.Message
 		if json.Unmarshal(items[i].Message, &m) != nil {
@@ -669,7 +718,7 @@ func (s *MpesaService) ListPending(ctx context.Context, userID int) ([]models.Mp
 		}
 		var rule *models.MpesaRule
 		for _, k := range ruleKeys(&m) {
-			if r, _ := s.repo.FindRule(ctx, userID, k[0], k[1]); r != nil {
+			if r := prefs.rules[k]; r != nil {
 				rule = r
 				break
 			}
@@ -757,6 +806,12 @@ func (s *MpesaService) Approve(ctx context.Context, userID, pendingID int, in mo
 			}
 		}
 	}
+	// The choice may answer the same question for other items, and the saved
+	// item is already part of the balance M-Pesa reported.
+	if settings, err := s.repo.GetSettings(ctx, userID); err == nil {
+		s.settleInbox(ctx, userID, settings.ReviewAll)
+	}
+	s.anchor(ctx, p.AccountID)
 	return &res, nil
 }
 
@@ -831,7 +886,16 @@ func (s *MpesaService) GetSettings(ctx context.Context, userID int) (models.Mpes
 }
 
 func (s *MpesaService) SetSettings(ctx context.Context, userID int, in models.MpesaSettings) (models.MpesaSettings, error) {
-	return in, s.repo.SetSettings(ctx, userID, in)
+	if err := s.repo.SetSettings(ctx, userID, in); err != nil {
+		return in, err
+	}
+	if !in.ReviewAll {
+		// "Stop asking me" also covers what is already waiting.
+		if _, err := s.Refresh(ctx, userID); err != nil {
+			s.log.WarnContext(ctx, "settle inbox after settings change failed", "error", err)
+		}
+	}
+	return in, nil
 }
 
 func firstNonEmpty(vals ...string) string {
@@ -843,10 +907,8 @@ func firstNonEmpty(vals ...string) string {
 	return ""
 }
 
-// AdjustToReported brings an account's app balance in line with the latest
-// SMS-reported balance by posting a one-off adjustment, then retries items
-// that were waiting for funds. Waiting items are accounted for, so their
-// money is not counted twice when they post afterwards.
+// AdjustToReported brings an account in line with the latest balance M-Pesa
+// reported. The app does this by itself after every sync and import.
 func (s *MpesaService) AdjustToReported(ctx context.Context, userID, accountID int) (*models.MpesaIngestResponse, error) {
 	a, err := s.accounts.GetAccountByID(ctx, accountID, userID)
 	if err != nil {
@@ -858,40 +920,45 @@ func (s *MpesaService) AdjustToReported(ctx context.Context, userID, accountID i
 	if a.ReportedBalance == nil {
 		return nil, apperr.Validation("no SMS balance has been reported for this account yet")
 	}
+	settings, err := s.repo.GetSettings(ctx, userID)
+	if err != nil {
+		return nil, fmt.Errorf("load mpesa settings: %w", err)
+	}
+	resp := &models.MpesaIngestResponse{Results: []models.MpesaIngestResult{}}
+	resp.Retried = s.settleInbox(ctx, userID, settings.ReviewAll)
+	s.anchor(ctx, accountID)
+	resp.Drift = s.drift(ctx, userID, accountID)
+	return resp, nil
+}
 
-	pendingNet, err := s.pendingNet(ctx, userID, accountID)
+// Refresh settles whatever no longer needs the user: inbox items the current
+// rules can record, and balances out of step with M-Pesa. The app calls it on
+// opening, so improvements reach existing data without a new message.
+func (s *MpesaService) Refresh(ctx context.Context, userID int) (*models.MpesaIngestResponse, error) {
+	settings, err := s.repo.GetSettings(ctx, userID)
+	if err != nil {
+		return nil, fmt.Errorf("load mpesa settings: %w", err)
+	}
+	resp := &models.MpesaIngestResponse{Results: []models.MpesaIngestResult{}}
+	resp.Retried = s.settleInbox(ctx, userID, settings.ReviewAll)
+	lines, err := s.accounts.ListByProvider(ctx, userID, "mpesa")
 	if err != nil {
 		return nil, err
 	}
-
-	diff := round2(*a.ReportedBalance - (a.Balance + a.HeldBalance + pendingNet))
-	resp := &models.MpesaIngestResponse{Results: []models.MpesaIngestResult{}}
-	if math.Abs(diff) >= 0.01 {
-		in := models.TransactionInput{
-			Title:     a.Name + " balance adjustment",
-			Amount:    math.Abs(diff),
-			AccountID: accountID,
-			Category:  "Balance adjustment",
-			Note:      "Matches the balance in your latest M-Pesa SMS",
-		}
-		var detail *models.TransactionDetail
-		if diff > 0 {
-			in.Type = "income"
-			detail, err = s.tx.CreateIncome(ctx, userID, in, "")
-		} else {
-			in.Type = "expense"
-			detail, err = s.tx.CreateExpense(ctx, userID, in, "")
-		}
-		if err != nil {
-			return nil, err
-		}
-		resp.Results = append(resp.Results, models.MpesaIngestResult{Status: models.IngestPosted, TransactionID: detail.Transaction.ID, Detail: "balance adjustment"})
+	for _, a := range lines {
+		s.anchor(ctx, a.ID)
 	}
-
-	settings, _ := s.repo.GetSettings(ctx, userID)
-	resp.Retried = s.retryWaiting(ctx, userID, settings.ReviewAll)
-	resp.Drift = s.drift(ctx, userID, accountID)
 	return resp, nil
+}
+
+// anchor makes the app show the balance M-Pesa last reported.
+func (s *MpesaService) anchor(ctx context.Context, accountID int) {
+	moved, err := s.accounts.AnchorToReported(ctx, accountID)
+	if err != nil {
+		s.log.WarnContext(ctx, "match reported balance failed", "account_id", accountID, "error", err)
+	} else if moved != 0 {
+		s.log.InfoContext(ctx, "balance matched to m-pesa", "account_id", accountID, "moved", moved)
+	}
 }
 
 // mpesaEffect is how a message moves the M-Pesa balance itself.

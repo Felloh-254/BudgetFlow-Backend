@@ -1,10 +1,14 @@
 package mpesa
 
 import (
+	"bytes"
+	"encoding/csv"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -81,33 +85,15 @@ func ParseStatement(data []byte, password string) (imported *StatementImport, er
 		return nil, fmt.Errorf("%w: unsupported page count", ErrInvalidStatement)
 	}
 
-	imported = &StatementImport{}
 	var columns *statementColumns
 	var pending *statementRecord
-	var charges []bool // parallel to imported.Messages
-	var inflows []bool // parallel to imported.Messages: money came in
+	var records []statementRecord
 
-	flush := func() error {
-		if pending == nil {
-			return nil
+	flush := func() {
+		if pending != nil {
+			records = append(records, *pending)
+			pending = nil
 		}
-		message, skip, err := pending.message()
-		if err != nil {
-			return err
-		}
-		if skip {
-			imported.SkippedRows++
-		} else {
-			imported.Messages = append(imported.Messages, *message)
-			charges = append(charges, pending.isCharge())
-			paidIn, _ := parseStatementAmount(pending.paidIn)
-			inflows = append(inflows, paidIn > 0)
-		}
-		pending = nil
-		if len(imported.Messages)+imported.SkippedRows > maxStatementRows {
-			return fmt.Errorf("%w: too many transaction rows", ErrInvalidStatement)
-		}
-		return nil
 	}
 
 	for pageNumber := 1; pageNumber <= reader.NumPage(); pageNumber++ {
@@ -121,9 +107,7 @@ func ParseStatement(data []byte, password string) (imported *StatementImport, er
 		rows := statementPageRows(texts)
 		for _, row := range rows {
 			if detected := detectStatementColumns(row.Content); detected != nil {
-				if err := flush(); err != nil {
-					return nil, err
-				}
+				flush()
 				columns = detected
 				continue
 			}
@@ -133,9 +117,7 @@ func ParseStatement(data []byte, password string) (imported *StatementImport, er
 			cells := statementCells(row.Content, *columns)
 			code := statementReceiptRE.FindStringSubmatch(cells[receiptCell])
 			if code != nil && strings.TrimSpace(cells[completionCell]) != "" {
-				if err := flush(); err != nil {
-					return nil, err
-				}
+				flush()
 				pending = &statementRecord{
 					code:       strings.ToUpper(code[1]),
 					completion: cells[completionCell],
@@ -166,11 +148,120 @@ func ParseStatement(data []byte, password string) (imported *StatementImport, er
 	if columns == nil {
 		return nil, fmt.Errorf("%w: statement columns were not found", ErrInvalidStatement)
 	}
-	if err := flush(); err != nil {
-		return nil, err
+	flush()
+	return statementFromRecords(records)
+}
+
+// ParseStatementCSV reads Safaricom's CSV (or Excel saved as CSV) export. It
+// has the PDF's columns, so its rows go through the same interpretation.
+func ParseStatementCSV(data []byte) (*StatementImport, error) {
+	data = bytes.TrimPrefix(data, []byte("\xef\xbb\xbf"))
+	firstLine, _, _ := bytes.Cut(data, []byte("\n"))
+	reader := csv.NewReader(bytes.NewReader(data))
+	reader.FieldsPerRecord = -1
+	reader.LazyQuotes = true
+	if bytes.Count(firstLine, []byte(";")) > bytes.Count(firstLine, []byte(",")) {
+		reader.Comma = ';'
+	}
+	var columns map[string]int
+	var records []statementRecord
+	for {
+		row, err := reader.Read()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("%w: the CSV file is damaged", ErrInvalidStatement)
+		}
+		if c := statementCSVColumns(row); c != nil {
+			columns = c
+			continue
+		}
+		if columns == nil {
+			continue // title and customer details above the table
+		}
+		cell := func(name string) string {
+			if i, ok := columns[name]; ok && i < len(row) {
+				return strings.TrimSpace(row[i])
+			}
+			return ""
+		}
+		code := statementReceiptRE.FindString(cell("receipt"))
+		if code == "" {
+			continue
+		}
+		record := statementRecord{
+			code: strings.ToUpper(code), completion: cell("completion"), details: cell("details"), status: cell("status"),
+			paidIn: cell("paid"), withdrawn: cell("withdraw"), balance: cell("balance"),
+		}
+		if _, ok := columns["status"]; !ok {
+			record.status = "Completed" // exports without the column list completed rows only
+		}
+		records = append(records, record)
+		if len(records) > maxStatementRows {
+			return nil, fmt.Errorf("%w: too many transaction rows", ErrInvalidStatement)
+		}
+	}
+	if columns == nil {
+		return nil, fmt.Errorf("%w: statement columns were not found", ErrInvalidStatement)
+	}
+	return statementFromRecords(records)
+}
+
+// statementCSVColumns maps column names to positions, or returns nil when
+// the row is not the table's header.
+func statementCSVColumns(row []string) map[string]int {
+	columns := map[string]int{}
+	for i, cell := range row {
+		v := strings.ToLower(strings.TrimSpace(cell))
+		for _, name := range []string{"receipt", "completion", "detail", "status", "paid", "withdraw", "balance"} {
+			if strings.Contains(v, name) {
+				if name == "detail" {
+					name = "details"
+				}
+				if _, taken := columns[name]; !taken {
+					columns[name] = i
+				}
+				break
+			}
+		}
+	}
+	for _, required := range []string{"receipt", "completion", "details", "paid", "withdraw"} {
+		if _, ok := columns[required]; !ok {
+			return nil
+		}
+	}
+	return columns
+}
+
+// statementFromRecords interprets the raw rows of a statement.
+func statementFromRecords(records []statementRecord) (*StatementImport, error) {
+	if len(records) > maxStatementRows {
+		return nil, fmt.Errorf("%w: too many transaction rows", ErrInvalidStatement)
+	}
+	imported := &StatementImport{}
+	var charges []bool // parallel to imported.Messages
+	var inflows []bool // parallel to imported.Messages: money came in
+	for _, record := range records {
+		message, skip, err := record.message()
+		if err != nil || skip {
+			// One unreadable row must not reject a whole year's statement;
+			// it is counted so the user is told.
+			imported.SkippedRows++
+			continue
+		}
+		imported.Messages = append(imported.Messages, *message)
+		charges = append(charges, record.isCharge())
+		paidIn, _ := parseStatementAmount(record.paidIn)
+		inflows = append(inflows, paidIn > 0)
 	}
 	imported.Messages, charges, imported.SkippedRows = resolveStatementReversals(imported.Messages, charges, inflows, imported.SkippedRows)
 	imported.Messages = foldStatementCharges(imported.Messages, charges)
+	// Statements are printed newest first. Return them oldest first so that
+	// rows sharing a second keep their real order when sorted by time.
+	if n := len(imported.Messages); n > 1 && imported.Messages[0].OccurredAt.After(imported.Messages[n-1].OccurredAt) {
+		slices.Reverse(imported.Messages)
+	}
 	if len(imported.Messages) == 0 {
 		return nil, fmt.Errorf("%w: no completed transactions were found", ErrInvalidStatement)
 	}
@@ -362,6 +453,7 @@ func foldStatementCharges(messages []Message, charges []bool) []Message {
 		}
 	}
 	fees := map[int]float64{}
+	after := map[int]float64{} // balance once the fee is taken too
 	skip := make([]bool, len(messages))
 	for i := range messages {
 		if !charges[i] {
@@ -369,6 +461,11 @@ func foldStatementCharges(messages []Message, charges []bool) []Message {
 		}
 		if j, ok := main[messages[i].Code]; ok {
 			fees[j] += messages[i].Amount
+			if b := messages[i].Balance; b != nil {
+				if v, seen := after[j]; !seen || *b < v {
+					after[j] = *b
+				}
+			}
 			skip[i] = true
 		}
 	}
@@ -380,6 +477,10 @@ func foldStatementCharges(messages []Message, charges []bool) []Message {
 		m := messages[i]
 		if fee, ok := fees[i]; ok {
 			m.Fee = math.Round((m.Fee+fee)*100) / 100
+			// As in the SMS, the balance is the one after payment and fee.
+			if v, ok := after[i]; ok && (m.Balance == nil || v < *m.Balance) {
+				m.Balance = &v
+			}
 		}
 		out = append(out, m)
 	}

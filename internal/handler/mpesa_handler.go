@@ -203,6 +203,15 @@ func (h *MpesaHandler) PutSettings(c echo.Context) error {
 	return c.JSON(http.StatusOK, s)
 }
 
+// Refresh handles POST /api/mpesa/refresh.
+func (h *MpesaHandler) Refresh(c echo.Context) error {
+	resp, err := h.mpesa.Refresh(c.Request().Context(), currentUserID(c))
+	if err != nil {
+		return respondError(c, err)
+	}
+	return c.JSON(http.StatusOK, resp)
+}
+
 // Adjust handles POST /api/mpesa/accounts/:id/adjust.
 func (h *MpesaHandler) Adjust(c echo.Context) error {
 	id, err := pathID(c)

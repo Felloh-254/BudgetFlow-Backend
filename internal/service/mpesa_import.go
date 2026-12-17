@@ -1,12 +1,13 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 	"log/slog"
+	"strings"
 	"time"
 
 	"budgetapp/internal/apperr"
@@ -43,14 +44,20 @@ func (s *MpesaService) ImportStatement(
 	if s.imports == nil {
 		return nil, errors.New("statement imports are not configured")
 	}
-	statement, err := mpesa.ParseStatement(pdfData, password)
+	var statement *mpesa.StatementImport
+	var err error
+	if bytes.HasPrefix(bytes.TrimSpace(pdfData[:min(len(pdfData), 1024)]), []byte("%PDF")) {
+		statement, err = mpesa.ParseStatement(pdfData, password)
+	} else {
+		statement, err = mpesa.ParseStatementCSV(pdfData)
+	}
 	switch {
 	case errors.Is(err, mpesa.ErrInvalidPDFPassword):
 		return nil, apperr.Validation("the PDF PIN is incorrect")
 	case errors.Is(err, mpesa.ErrInvalidStatement):
 		s.log.WarnContext(ctx, "mpesa statement rejected", "user_id", userID, "reason", err.Error())
 		reason := strings.TrimPrefix(err.Error(), mpesa.ErrInvalidStatement.Error()+": ")
-		return nil, apperr.Validation("could not read this M-Pesa statement (" + reason + "); check that it is the full statement PDF from Safaricom")
+		return nil, apperr.Validation("could not read this M-Pesa statement (" + reason + "); check that it is the full statement from Safaricom, as PDF or CSV")
 	case err != nil:
 		return nil, fmt.Errorf("parse M-Pesa statement: %w", err)
 	}
@@ -168,7 +175,7 @@ func (s *MpesaService) runImport(ctx context.Context, c *repository.ClaimedImpor
 		log.ErrorContext(ctx, "mpesa import: load settings failed", "error", err)
 		return
 	}
-	rules, err := s.loadRules(ctx, userID)
+	prefs, err := s.loadPrefs(ctx, userID)
 	if err != nil {
 		log.ErrorContext(ctx, "mpesa import: load rules failed", "error", err)
 		return
@@ -186,14 +193,14 @@ func (s *MpesaService) runImport(ctx context.Context, c *repository.ClaimedImpor
 			return
 		}
 		if time.Since(rulesAt) > importRuleRefresh {
-			if fresh, err := s.loadRules(ctx, userID); err == nil {
-				rules, rulesAt = fresh, time.Now()
+			if fresh, err := s.loadPrefs(ctx, userID); err == nil {
+				prefs, rulesAt = fresh, time.Now()
 			}
 		}
 		// A statement is history the user chose to import: post it directly
 		// instead of honouring "review every transaction" (meant for live SMS).
 		// Rules that ask for review still apply.
-		result := s.processWithRules(ctx, userID, job.AccountID, &messages[i], false, nil, rules)
+		result := s.processWithRules(ctx, userID, job.AccountID, &messages[i], false, nil, prefs)
 		if ctx.Err() != nil {
 			return // the row may have failed because of shutdown; redo it on resume
 		}
@@ -215,7 +222,8 @@ func (s *MpesaService) runImport(ctx context.Context, c *repository.ClaimedImpor
 		}
 	}
 
-	job.Retried = s.retryWaiting(ctx, userID, settings.ReviewAll)
+	job.Retried = s.settleInbox(ctx, userID, settings.ReviewAll)
+	s.anchor(ctx, job.AccountID)
 	job.Drift = s.drift(ctx, userID, job.AccountID)
 	if ctx.Err() != nil {
 		return
